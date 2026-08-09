@@ -6,28 +6,20 @@ export const TutorialWidget: React.FC = () => {
   const [processingProgress, setProcessingProgress] = useState(0);
   const [processingText, setProcessingText] = useState('Analisando as cenas do filme...');
 
-  // Check for first access on mount
+  // Ensure tutorial is minimized by default so it never interrupts the app or rendering
   useEffect(() => {
-    const firstAccess = localStorage.getItem('cineastakids_first_access') !== 'false';
-    if (firstAccess) {
-      setIsMaximized(true);
-      // Mark first access as seen so it doesn't auto-open again on reload
-      localStorage.setItem('cineastakids_first_access', 'false');
-    }
+    localStorage.setItem('cineastakids_first_access', 'false');
 
-    // Listen for custom force-open events
+    // Listen for manual trigger events only
     const handleForceOpen = () => {
       setIsMaximized(true);
-      // Scroll to widget if offscreen
       window.scrollTo({ top: 0, behavior: 'smooth' });
     };
 
     window.addEventListener('open-tutorial-video', handleForceOpen);
-    window.addEventListener('open-tutorial-video-force', handleForceOpen);
 
     return () => {
       window.removeEventListener('open-tutorial-video', handleForceOpen);
-      window.removeEventListener('open-tutorial-video-force', handleForceOpen);
     };
   }, []);
 

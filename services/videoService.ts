@@ -67,25 +67,28 @@ const ensurePublicImageUrl = async (imageUrl: string, index: number, chapterInfo
     return await uploadBase64Image(imageUrl, index);
   }
 
-  // 2. Se for link do Pollinations ou outro link dinâmico, tenta baixar e hospedar localmente
-  // para blindar contra timeouts e instabilidades de APIs de terceiros.
-  if (imageUrl.includes('pollinations.ai') || imageUrl.includes('image.pollinations.ai')) {
-    try {
-      const res = await fetch(imageUrl);
-      if (res.ok) {
-        const blob = await res.blob();
-        const reader = new FileReader();
-        const base64Promise = new Promise<string>((resolve, reject) => {
-          reader.onloadend = () => resolve(reader.result as string);
-          reader.onerror = reject;
-        });
-        reader.readAsDataURL(blob);
-        const base64Data = await base64Promise;
-        return await uploadBase64Image(base64Data, index);
+  // 2. Se for link do Pollinations ou outro link dinâmico, baixa e hospeda no servidor local
+  // chamando o endpoint de cache de imagem remoto que resolve CORS e instabilidades de APIs de terceiros.
+  try {
+    const res = await fetch('/api/cache-image', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        imageUrl,
+        index
+      }),
+    });
+
+    if (res.ok) {
+      const data = await res.json();
+      if (data.success && data.url) {
+        return window.location.origin + data.url;
       }
-    } catch (e) {
-      console.warn("Could not download/cache pollinations image, using direct URL as fallback", e);
     }
+  } catch (e) {
+    console.warn("Could not cache remote image via local server API, using direct URL as fallback", e);
   }
 
   return imageUrl;
@@ -109,7 +112,7 @@ export const videoService = {
   /**
    * Constrói o JSON do Shotstack e envia para a API
    */
-  generateStoryVideo: async (story: Story): Promise<string> => {
+  generateStoryVideo: async (story: Story, isAnimated: boolean = false): Promise<string> => {
     if (!API_KEY) {
       throw new Error("Chave de API do Shotstack não configurada (.env).");
     }
@@ -120,40 +123,58 @@ export const videoService = {
     const aspectRatio = story.videoAspectRatio || '16:9';
     const isPortrait = aspectRatio === '9:16';
 
-    // --- FAIXA 1 e 2: IMAGENS e TEXTO ---
+    // --- FAIXA 1 e 2: IMAGENS / VÍDEOS e TEXTO ---
     for (let i = 0; i < story.chapters.length; i++) {
       const chapter = story.chapters[i];
       const duration = videoService.calculateDuration(chapter.text);
       
-      // Garante uma imagem estática e estável no nosso próprio servidor do Cloud Run!
-      let rawImage = chapter.generatedImage;
-      
-      // Fallback caso não tenha imagem gerada
-      if (!rawImage) {
-        const seed = Math.floor(Math.random() * 99999);
-        const visualDesc = chapter.visualDescription || chapter.title || "children illustration";
-        const visualPrompt = `children book illustration, vector art, colorful, cute, flat style, ${visualDesc}`;
-        rawImage = `https://image.pollinations.ai/prompt/${encodeURIComponent(visualPrompt)}?width=1024&height=600&seed=${seed}&nologo=true&model=flux`;
-      }
+      // Se for vídeo animado (Luma) e tiver o link do vídeo, criamos um asset de vídeo
+      if (isAnimated && chapter.lumaVideoUrl) {
+        clips.push({
+          asset: {
+            type: 'video',
+            src: chapter.lumaVideoUrl,
+            fit: 'cover',
+            volume: 0,
+          },
+          start: startTime,
+          length: duration,
+          transition: {
+            in: 'fade',
+            out: 'fade',
+          },
+        });
+      } else {
+        // Garante uma imagem estática e estável no nosso próprio servidor do Cloud Run!
+        let rawImage = chapter.generatedImage;
+        
+        // Fallback caso não tenha imagem gerada
+        if (!rawImage) {
+          const seed = Math.floor(Math.random() * 99999);
+          const visualDesc = chapter.visualDescription || chapter.title || "children illustration";
+          const visualPrompt = `children book illustration, vector art, colorful, cute, flat style, ${visualDesc}`;
+          rawImage = `https://image.pollinations.ai/prompt/${encodeURIComponent(visualPrompt)}?width=1024&height=600&seed=${seed}&nologo=true&model=flux`;
+        }
 
-      // Converte para link estático local hospedado por nós
-      const imageUrl = await ensurePublicImageUrl(rawImage, i, chapter);
-      
-      // Asset de Imagem
-      clips.push({
-        asset: {
-          type: 'image',
-          src: imageUrl,
-          fit: 'cover',
-        },
-        start: startTime,
-        length: duration,
-        effect: i % 2 === 0 ? 'zoomIn' : 'slideRight', // Alterna efeitos de movimento (Ken Burns effect)
-        transition: {
-          in: 'fade',
-          out: 'fade',
-        },
-      });
+        // Converte para link estático local hospedado por nós
+        const imageUrl = await ensurePublicImageUrl(rawImage, i, chapter);
+        
+        // Asset de Imagem
+        clips.push({
+          asset: {
+            type: 'image',
+            src: imageUrl,
+            fit: 'cover',
+          },
+          start: startTime,
+          length: duration,
+          effect: i % 2 === 0 ? 'zoomIn' : 'slideRight', // Alterna efeitos de movimento (Ken Burns effect)
+          transition: {
+            in: 'fade',
+            out: 'fade',
+          },
+        });
+      }
 
       // Asset de Texto (Título do Capítulo e Legendas completas)
       textClips.push({
@@ -209,9 +230,9 @@ export const videoService = {
       },
       output: {
         format: 'mp4',
-        resolution: 'sd', // SD para economizar créditos e renderizar rápido
+        resolution: 'hd', // HD (1280x720 / 720x1280) para alta definição e compatibilidade total com Instagram/Reels/TikTok/YouTube Kids
         aspectRatio: aspectRatio, // '16:9' ou '9:16'
-        fps: 25,
+        fps: 30, // 30 FPS para fluidez nativa e perfeita aceitação nas redes sociais
       },
     };
 

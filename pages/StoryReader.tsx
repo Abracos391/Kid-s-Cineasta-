@@ -41,6 +41,8 @@ const StoryReader: React.FC = () => {
   const [thumbnailTitle, setThumbnailTitle] = useState('');
   const [thumbnailCta, setThumbnailCta] = useState('ENSINAR BRINCANDO, DIGA SIM!');
   const [showLogo, setShowLogo] = useState(true);
+  const [thumbnailLayout, setThumbnailLayout] = useState<'left' | 'center'>('left');
+  const [thumbnailStyle, setThumbnailStyle] = useState<'pure' | 'banner'>('pure');
 
   // VOICE CONFIGURATION
   const [selectedVoice, setSelectedVoice] = useState<string>('Kore');
@@ -75,8 +77,8 @@ const StoryReader: React.FC = () => {
       const promo = await generateYoutubePromo(story.title, chaptersText);
       const updatedStory = { ...story, youtubePromo: promo };
       setStory(updatedStory);
-      if (promo && promo.titles && promo.titles[0]) {
-        setThumbnailTitle(promo.titles[0]);
+      if (promo) {
+        setThumbnailTitle(extractShortHook({ ...story, youtubePromo: promo }));
       }
       await updateStoryInDB(updatedStory);
     } catch (e) {
@@ -101,6 +103,47 @@ const StoryReader: React.FC = () => {
       alert("Erro ao gerar imagem de capa.");
     } finally {
       setGeneratingThumbnail(false);
+    }
+  };
+
+  const extractShortHook = (storyObj: any): string => {
+    if (!storyObj) return 'NÃO VAI DORMIR!';
+    if (storyObj.youtubePromo?.thumbnailText) {
+      return storyObj.youtubePromo.thumbnailText.trim().toUpperCase();
+    }
+    if (storyObj.youtubePromo?.thumbnailIdea) {
+      // Tenta extrair texto entre aspas do thumbnailIdea (ex: "A MAIOR CONFUSÃO!")
+      const match = storyObj.youtubePromo.thumbnailIdea.match(/"([^"]+)"/);
+      if (match && match[1]) {
+        return match[1].trim().toUpperCase();
+      }
+      // Caso não tenha aspas, limpa caracteres especiais e pega até 4 palavras
+      const clean = storyObj.youtubePromo.thumbnailIdea.replace(/[.,\/#!$%\^&\*;:{}=\-_`~()]/g,"");
+      const words = clean.split(/\s+/).filter((w: string) => w.length > 2);
+      if (words.length > 0) {
+        return words.slice(0, 4).join(' ').toUpperCase();
+      }
+    }
+    // Se falhar, pega uma versão encurtada do título (até 3 palavras)
+    const titleWords = (storyObj.title || '').replace(/[.,\/#!$%\^&\*;:{}=\-_`~()]/g,"").split(/\s+/).filter((w: string) => w.length > 2);
+    if (titleWords.length > 0) {
+      return titleWords.slice(0, 3).join(' ').toUpperCase() + '!';
+    }
+    return 'QUE DÓ!';
+  };
+
+  const getHtmlFontSize = (text: string, layout: 'left' | 'center'): string => {
+    const len = text.length;
+    if (layout === 'left') {
+      if (len <= 8) return 'calc(2.5rem + 1vw)';
+      if (len <= 14) return 'calc(1.8rem + 0.8vw)';
+      if (len <= 20) return 'calc(1.3rem + 0.6vw)';
+      return 'calc(1rem + 0.4vw)';
+    } else {
+      if (len <= 8) return 'calc(3.5rem + 1.2vw)';
+      if (len <= 14) return 'calc(2.5rem + 1vw)';
+      if (len <= 20) return 'calc(1.8rem + 0.8vw)';
+      return 'calc(1.3rem + 0.6vw)';
     }
   };
 
@@ -187,58 +230,114 @@ const StoryReader: React.FC = () => {
         ctx.restore();
       }
 
-      // 4. Desenha o Título Principal em duas linhas com fundos inclinados e contornos
+      // 4. Desenha o Título Principal em duas linhas seguindo as diretrizes de alto impacto do canal (Regra dos 3 Terços)
       const [line1, line2] = splitTextIntoTwoLines(thumbnailTitle);
 
-      const drawTextLineWithBanner = (text: string, y: number, bgColor: string, textColor: string, angle: number) => {
+      const drawTextLineWithConfig = (
+        text: string, 
+        y: number, 
+        bgColor: string, 
+        textColor: string, 
+        angle: number,
+        layout: 'left' | 'center',
+        style: 'pure' | 'banner'
+      ) => {
         if (!text) return;
         ctx.save();
         
-        ctx.translate(640, y);
+        // Regra dos 3 Terços: texto grande no lado esquerdo (x=80) ou centralizado (x=640)
+        const x = layout === 'left' ? 80 : 640;
+        const align = layout === 'left' ? 'left' : 'center';
+
+        ctx.translate(x, y);
         ctx.rotate(angle * Math.PI / 180);
 
-        ctx.font = '900 68px "Impact", "Arial Black", "Trebuchet MS", sans-serif';
-        const textWidth = ctx.measureText(text).width;
-        const bannerWidth = textWidth + 80;
-        const bannerHeight = 100;
-
-        // Sombra projetada do banner
-        ctx.fillStyle = 'rgba(0, 0, 0, 0.4)';
-        ctx.beginPath();
-        ctx.roundRect(-bannerWidth / 2 + 12, -bannerHeight / 2 + 12, bannerWidth, bannerHeight, 15);
-        ctx.fill();
-
-        // Caixa do banner
-        ctx.fillStyle = bgColor;
-        ctx.strokeStyle = '#000000';
-        ctx.lineWidth = 10;
+        let fontSize = 78;
+        const maxAllowedWidth = layout === 'left' ? 620 : 1120;
         
-        ctx.beginPath();
-        ctx.roundRect(-bannerWidth / 2, -bannerHeight / 2, bannerWidth, bannerHeight, 15);
-        ctx.fill();
-        ctx.stroke();
-
-        // Configuração do texto centralizado
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
+        ctx.font = `900 ${fontSize}px "Impact", "Arial Black", "Trebuchet MS", sans-serif`;
+        let textWidth = ctx.measureText(text).width;
         
-        // Contorno preto espesso da fonte cartoon
-        ctx.strokeStyle = '#000000';
-        ctx.lineWidth = 14;
-        ctx.lineJoin = 'round';
-        ctx.strokeText(text, 0, 0);
+        while (textWidth > maxAllowedWidth && fontSize > 24) {
+          fontSize -= 3;
+          ctx.font = `900 ${fontSize}px "Impact", "Arial Black", "Trebuchet MS", sans-serif`;
+          textWidth = ctx.measureText(text).width;
+        }
 
-        // Preenchimento de cor principal
-        ctx.fillStyle = textColor;
-        ctx.fillText(text, 0, 0);
+        if (style === 'banner') {
+          // Com Tarja/Faixa de fundo
+          const bannerWidth = textWidth + 80;
+          const bannerHeight = 110;
+          const bannerX = layout === 'left' ? bannerWidth / 2 - 40 : 0;
+
+          // Sombra projetada do banner
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.4)';
+          ctx.beginPath();
+          ctx.roundRect(bannerX - bannerWidth / 2 + 12, -bannerHeight / 2 + 12, bannerWidth, bannerHeight, 15);
+          ctx.fill();
+
+          // Caixa do banner
+          ctx.fillStyle = bgColor;
+          ctx.strokeStyle = '#000000';
+          ctx.lineWidth = 10;
+          
+          ctx.beginPath();
+          ctx.roundRect(bannerX - bannerWidth / 2, -bannerHeight / 2, bannerWidth, bannerHeight, 15);
+          ctx.fill();
+          ctx.stroke();
+
+          // Configuração do texto centralizado dentro do banner correspondente
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          
+          // Contorno preto espesso da fonte cartoon
+          ctx.strokeStyle = '#000000';
+          ctx.lineWidth = 16;
+          ctx.lineJoin = 'round';
+          ctx.strokeText(text, bannerX, 0);
+
+          // Preenchimento de cor principal
+          ctx.fillStyle = textColor;
+          ctx.fillText(text, bannerX, 0);
+        } else {
+          // Estilo de Texto Puro Tridimensional (Sugerido pelo Manual do Canal): SEM tarja
+          // Utiliza contorno preto ultra espesso e sombras projetadas dramáticas para contraste perfeito
+          ctx.textAlign = align;
+          ctx.textBaseline = 'middle';
+          
+          // Sombra tridimensional projetada
+          ctx.shadowColor = 'rgba(0, 0, 0, 0.9)';
+          ctx.shadowBlur = 12;
+          ctx.shadowOffsetX = 8;
+          ctx.shadowOffsetY = 8;
+
+          // Contorno preto inicial espesso
+          ctx.strokeStyle = '#000000';
+          ctx.lineWidth = 22;
+          ctx.lineJoin = 'round';
+          ctx.strokeText(text, 0, 0);
+
+          // Remove efeito de sombra do canvas para o preenchimento não embaçar
+          ctx.shadowColor = 'transparent';
+          ctx.shadowBlur = 0;
+          ctx.shadowOffsetX = 0;
+          ctx.shadowOffsetY = 0;
+
+          // Desenha contorno novamente para nitidez máxima
+          ctx.strokeText(text, 0, 0);
+
+          // Preenchimento de cor principal
+          ctx.fillStyle = textColor;
+          ctx.fillText(text, 0, 0);
+        }
 
         ctx.restore();
       };
 
-      // Linha 1: Faixa Amarela com texto preto (Inclinada levemente para a esquerda)
-      drawTextLineWithBanner(line1, 160, '#FFD700', '#000000', -2);
-      // Linha 2: Faixa Rosa com texto branco (Inclinada levemente para a direita)
-      drawTextLineWithBanner(line2, 260, '#FF1493', '#FFFFFF', 1.5);
+      // Linha 1: Texto Amarelo (Inclinado levemente para a esquerda)
+      drawTextLineWithConfig(line1, 160, '#FFD700', '#FFD700', -2, thumbnailLayout, thumbnailStyle);
+      // Linha 2: Texto Rosa Vibrante ou Branco (Inclinado levemente para a direita)
+      drawTextLineWithConfig(line2, 270, '#FF1493', thumbnailStyle === 'pure' ? '#FF1493' : '#FFFFFF', 1.5, thumbnailLayout, thumbnailStyle);
 
       // 5. Desenha o balão de chamada (CTA) na parte inferior central
       if (thumbnailCta) {
@@ -314,360 +413,9 @@ const StoryReader: React.FC = () => {
   };
 
   const renderAdminPanel = () => {
-    if (!story) return null;
-
-    return (
-      <div className="w-full max-w-2xl mt-8 bg-slate-900 text-white rounded-2xl border-4 border-red-600 p-6 shadow-2xl animate-fade-in text-left">
-        <div className="flex items-center gap-3 border-b border-slate-700 pb-4 mb-4">
-          <span className="text-3xl">🚀</span>
-          <div>
-            <h2 className="font-heading text-2xl text-red-500 font-bold">Painel de Marketing do Canal</h2>
-            <p className="text-xs text-slate-400 font-mono">EXCLUSIVO: Administrador Cineasta Kids</p>
-          </div>
-        </div>
-
-        {/* Info Box sobre Roteiro Psicológico */}
-        <div className="bg-slate-800 border-l-4 border-yellow-500 p-3 rounded mb-6 text-sm">
-          <p className="font-bold text-yellow-400 flex items-center gap-1">
-            <span>🧠</span> Roteiro Psicológico Ativo
-          </p>
-          <p className="text-slate-300 mt-1">
-            Esta história segue o fluxo de retenção acelerado (Gancho Inicial de 5s, cliffhangers nos capítulos 2 e 3, e Call-to-Action interativo no capítulo 4) para maximizar o tempo de exibição (Watch Time) e interações no YouTube Kids.
-          </p>
-        </div>
-
-        {!story.youtubePromo ? (
-          <div className="text-center py-6 bg-slate-800/50 rounded-xl border border-dashed border-slate-600">
-            <p className="text-sm text-slate-300 mb-4 font-bold">
-              Metadados de divulgação não encontrados para esta história.
-            </p>
-            <Button
-              variant="primary"
-              onClick={handleGenerateOnDemandPromo}
-              loading={generatingPromo}
-              disabled={generatingPromo}
-              className="px-6 py-2 bg-red-600 hover:bg-red-700"
-            >
-              {generatingPromo ? 'Gerando Metadados...' : '⚡ Gerar Metadados do YouTube'}
-            </Button>
-          </div>
-        ) : (
-          <div className="space-y-6">
-            {/* Títulos Sugeridos */}
-            <div>
-              <h3 className="font-heading text-lg text-yellow-400 mb-2 font-bold">🎯 Títulos para Alta Taxa de Cliques (CTR)</h3>
-              <p className="text-xs text-slate-400 mb-2">Títulos curtos, curiosos e impactantes otimizados para cliques de crianças e pais:</p>
-              <div className="space-y-2">
-                {story.youtubePromo.titles.map((titleText, idx) => (
-                  <div key={idx} className="flex items-center justify-between bg-slate-800 p-3 rounded border border-slate-700 text-sm gap-4">
-                    <span className="font-bold text-slate-200">{titleText}</span>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        onClick={() => {
-                          setThumbnailTitle(titleText);
-                          setCopiedField(`use-${idx}`);
-                          setTimeout(() => setCopiedField(null), 1500);
-                        }}
-                        className="text-xs bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-2.5 py-1 rounded transition-colors"
-                      >
-                        {copiedField === `use-${idx}` ? 'Aplicado! ✨' : 'Usar na Capa 🎨'}
-                      </button>
-                      <button
-                        onClick={() => handleCopyToClipboard(titleText, `title-${idx}`)}
-                        className="text-xs bg-red-600 hover:bg-red-700 text-white font-bold px-2.5 py-1 rounded transition-colors"
-                      >
-                        {copiedField === `title-${idx}` ? 'Copiado! ✓' : 'Copiar'}
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            {/* Capa / Thumbnail */}
-            <div className="border-t border-slate-800 pt-6">
-              <h3 className="font-heading text-lg text-yellow-400 mb-2 font-bold">🖼️ Gerador de Capa de Alto Impacto (Thumbnail)</h3>
-              
-              <div className="bg-slate-800 p-4 rounded border border-slate-700 text-sm space-y-3 mb-4">
-                <div>
-                  <p className="text-xs font-bold text-slate-400 uppercase tracking-wide">💡 Ideia de Thumbnail sugerida pelo Gemini:</p>
-                  <p className="text-slate-200 mt-1 font-bold italic">"{story.youtubePromo.thumbnailIdea}"</p>
-                </div>
-                <div>
-                  <p className="text-xs font-bold text-slate-400 uppercase tracking-wide">🤖 Prompt de Imagem Enviado:</p>
-                  <p className="text-slate-300 mt-1 font-mono text-xs select-all bg-slate-950 p-2 rounded max-h-24 overflow-y-auto">
-                    {story.youtubePromo.thumbnailPrompt}
-                  </p>
-                </div>
-              </div>
-
-              <div className="space-y-4">
-                <Button
-                  onClick={handleGenerateThumbnailImage}
-                  loading={generatingThumbnail}
-                  disabled={generatingThumbnail}
-                  className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-bold"
-                >
-                  {generatingThumbnail ? 'Gerando Ilustração pelo Gemini...' : '🎨 Gerar Imagem de Fundo (16:9)'}
-                </Button>
-
-                {generatedThumbnailUrl ? (
-                  <div className="bg-slate-950 p-5 rounded-2xl border-2 border-indigo-500/50 animate-fade-in space-y-5">
-                    
-                    {/* LIVE PREVIEW BOX (16:9 Aspect Ratio) */}
-                    <div>
-                      <p className="text-xs font-black text-indigo-400 uppercase tracking-wider mb-2 text-center">✨ Pré-visualização em Tempo Real (Live Preview)</p>
-                      <div className="relative w-full aspect-video rounded-xl overflow-hidden border-4 border-black bg-slate-900 shadow-2xl select-none">
-                        
-                        {/* Background Base Image */}
-                        <img 
-                          src={generatedThumbnailUrl} 
-                          alt="Fundo da Capa" 
-                          className="w-full h-full object-cover" 
-                          referrerPolicy="no-referrer"
-                        />
-                        
-                        {/* Shadow vignette */}
-                        <div className="absolute inset-0 bg-gradient-to-t from-black/50 via-transparent to-black/30 pointer-events-none" />
-                        
-                        {/* WATERMARK / LOGO OVERLAY */}
-                        {showLogo && (
-                          <div 
-                            className="absolute top-3 right-3 bg-white border-[3px] border-black rounded-xl px-3 py-1 flex flex-col items-center justify-center shadow-md rotate-3"
-                          >
-                            <span className="font-sans font-black text-black text-[10px] md:text-sm leading-none">Cineasta</span>
-                            <span 
-                              className="font-sans font-black text-pink-600 text-xs md:text-lg leading-none"
-                              style={{ textShadow: '1px 1px 0 #000' }}
-                            >
-                              KIDS
-                            </span>
-                          </div>
-                        )}
-
-                        {/* HIGH-IMPACT ROTATED TEXT BANNERS (Centered) */}
-                        <div className="absolute inset-x-0 top-1/2 -translate-y-2/3 flex flex-col items-center justify-center gap-2 md:gap-3 px-4 pointer-events-none">
-                          {/* Line 1 (Yellow Banner / Black Text) */}
-                          {splitTextIntoTwoLines(thumbnailTitle)[0] && (
-                            <div 
-                              className="bg-[#FFD700] border-[3px] border-black text-black px-3 py-1 rounded-lg font-heading font-black text-center text-xs sm:text-base md:text-xl xl:text-2xl uppercase tracking-wide shadow-md -rotate-2 transform scale-105"
-                            >
-                              <span>{splitTextIntoTwoLines(thumbnailTitle)[0]}</span>
-                            </div>
-                          )}
-                          {/* Line 2 (Pink Banner / White Text with outline) */}
-                          {splitTextIntoTwoLines(thumbnailTitle)[1] && (
-                            <div 
-                              className="bg-[#FF1493] border-[3px] border-black text-white px-3 py-1 rounded-lg font-heading font-black text-center text-xs sm:text-base md:text-xl xl:text-2xl uppercase tracking-wide shadow-md rotate-1 transform scale-105"
-                            >
-                              <span style={{ textShadow: '2px 2px 0 #000' }}>{splitTextIntoTwoLines(thumbnailTitle)[1]}</span>
-                            </div>
-                          )}
-                        </div>
-
-                        {/* CALL-TO-ACTION (CTA) PILL AT THE BOTTOM */}
-                        {thumbnailCta && (
-                          <div 
-                            className="absolute bottom-3 left-1/2 -translate-x-1/2 bg-[#FFFDD0] border-[3px] border-black text-purple-900 px-4 py-1 rounded-full font-heading font-black text-center text-[10px] sm:text-xs md:text-sm uppercase tracking-wider shadow-md -rotate-1 whitespace-nowrap"
-                            style={{ textShadow: '1px 1px 0 #FFF' }}
-                          >
-                            {thumbnailCta}
-                          </div>
-                        )}
-
-                      </div>
-                    </div>
-
-                    {/* INTERACTIVE CONTROLS */}
-                    <div className="bg-slate-900 p-4 rounded-xl border border-slate-800 space-y-4">
-                      <p className="text-xs font-black text-yellow-400 uppercase tracking-wide">✍️ Personalizar Textos da Capa</p>
-                      
-                      <div className="space-y-3">
-                        {/* Title Input */}
-                        <div>
-                          <label className="block text-xs font-bold text-slate-400 mb-1">Título da Capa (Dividido automaticamente em 2 linhas):</label>
-                          <input 
-                            type="text"
-                            value={thumbnailTitle}
-                            onChange={(e) => setThumbnailTitle(e.target.value)}
-                            placeholder="Ex: APRENDA BRINCANDO HOJE!"
-                            className="w-full bg-slate-950 border border-slate-700 rounded p-2 text-sm text-slate-100 font-bold focus:outline-none focus:border-yellow-400"
-                          />
-                          <p className="text-[10px] text-slate-500 mt-1">
-                            💡 Dica: Você pode tocar em qualquer um dos títulos de alta conversão gerados acima para preenchê-lo aqui!
-                          </p>
-                        </div>
-
-                        {/* CTA Input */}
-                        <div>
-                          <label className="block text-xs font-bold text-slate-400 mb-1">Chamada de Impacto (CTA / Balão Inferior):</label>
-                          <input 
-                            type="text"
-                            value={thumbnailCta}
-                            onChange={(e) => setThumbnailCta(e.target.value)}
-                            placeholder="Ex: ENSINAR BRINCANDO, DIGA SIM!"
-                            className="w-full bg-slate-950 border border-slate-700 rounded p-2 text-sm text-slate-100 font-bold focus:outline-none focus:border-yellow-400"
-                          />
-                        </div>
-
-                        {/* Logo Toggle Checkbox */}
-                        <div className="flex items-center gap-2 pt-1">
-                          <input 
-                            type="checkbox"
-                            id="toggleLogoCheck"
-                            checked={showLogo}
-                            onChange={(e) => setShowLogo(e.target.checked)}
-                            className="w-4 h-4 rounded text-indigo-600 focus:ring-0 bg-slate-950 border-slate-700 cursor-pointer"
-                          />
-                          <label htmlFor="toggleLogoCheck" className="text-xs font-bold text-slate-300 cursor-pointer select-none">
-                            Exibir Logotipo Oficial "Cineasta KIDS" na Capa
-                          </label>
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* CANVAS DOWNLOAD ACTION */}
-                    <div className="text-center">
-                      <Button
-                        onClick={handleDownloadThumbnailWithOverlays}
-                        className="w-full py-3.5 bg-green-600 hover:bg-green-700 text-white font-black text-base shadow-xl rounded-xl transition-all duration-200"
-                      >
-                        📥 Baixar Capa de Alto Impacto (1280x720 JPG)
-                      </Button>
-                      <p className="text-[10px] text-slate-400 mt-2">
-                        O sistema vai mesclar as faixas de texto, logotipo e CTA diretamente na imagem em alta resolução!
-                      </p>
-                    </div>
-
-                  </div>
-                ) : (
-                  <div className="bg-slate-800 p-6 rounded-xl border border-dashed border-slate-700 text-center text-slate-400">
-                    <p className="text-sm">Nenhuma imagem de fundo gerada ainda para esta história.</p>
-                    <p className="text-xs mt-1 text-slate-500">Gere a imagem acima para ativar o editor e visualizador de capas!</p>
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Configuração de Vídeo (Shotstack) */}
-            <div className="border-t border-slate-800 pt-6">
-              <h3 className="font-heading text-lg text-yellow-400 mb-2 font-bold flex items-center gap-2">
-                <span>📹</span> Configuração do Vídeo Viral (Shotstack)
-              </h3>
-              <p className="text-xs text-slate-400 mb-4">Escolha o formato do vídeo para renderizações automáticas na nuvem ou gravação local:</p>
-              
-              <div className="flex flex-col sm:flex-row gap-4 items-center justify-between bg-slate-950 p-4 rounded-xl border border-slate-800">
-                <div className="flex gap-2">
-                  <button
-                    onClick={async () => {
-                      const updatedStory = { ...story, videoAspectRatio: '16:9' };
-                      setStory(updatedStory);
-                      await updateStoryInDB(updatedStory);
-                    }}
-                    className={`px-4 py-2 rounded-lg font-bold text-xs border-2 transition-all ${
-                      (story.videoAspectRatio || '16:9') === '16:9'
-                        ? 'bg-indigo-600 border-indigo-400 text-white shadow-cartoon'
-                        : 'bg-transparent border-slate-700 text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    📺 Paisagem (16:9)
-                  </button>
-                  <button
-                    onClick={async () => {
-                      const updatedStory = { ...story, videoAspectRatio: '9:16' };
-                      setStory(updatedStory);
-                      await updateStoryInDB(updatedStory);
-                    }}
-                    className={`px-4 py-2 rounded-lg font-bold text-xs border-2 transition-all ${
-                      story.videoAspectRatio === '9:16'
-                        ? 'bg-indigo-600 border-indigo-400 text-white shadow-cartoon'
-                        : 'bg-transparent border-slate-700 text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    📱 Retrato (9:16)
-                  </button>
-                </div>
-
-                <div className="shrink-0">
-                  {videoStatus === 'idle' && (
-                    <Button
-                      variant="danger"
-                      size="sm"
-                      onClick={handleGenerateVideo}
-                      className="bg-red-600 hover:bg-red-700 text-white font-bold text-xs px-4 py-2 rounded-lg shadow-doodle"
-                    >
-                      🚀 Renderizar MP4 na Nuvem
-                    </Button>
-                  )}
-                  {videoStatus === 'queued' && (
-                    <span className="text-xs font-mono text-yellow-400 animate-pulse">Aguardando Fila...</span>
-                  )}
-                  {videoStatus === 'rendering' && (
-                    <span className="text-xs font-mono text-indigo-400">Processando ({videoProgress}%)</span>
-                  )}
-                  {videoStatus === 'done' && videoUrl && (
-                    <a
-                      href={videoUrl}
-                      download={`Video_${story.title.replace(/\s+/g, '_')}.mp4`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="bg-green-600 hover:bg-green-700 text-white font-bold text-xs px-4 py-2 rounded-lg inline-block border border-black shadow-doodle"
-                    >
-                      📥 Baixar Vídeo MP4
-                    </a>
-                  )}
-                  {videoStatus === 'failed' && (
-                    <div className="flex flex-col items-end gap-1">
-                      <span className="text-xs text-red-500 font-bold">Falha na renderização</span>
-                      <button onClick={handleGenerateVideo} className="text-[10px] text-yellow-400 underline font-bold">Tentar novamente</button>
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {/* Descrição SEO */}
-            <div className="border-t border-slate-800 pt-6">
-              <div className="flex items-center justify-between mb-2">
-                <h3 className="font-heading text-lg text-yellow-400 font-bold">📝 Descrição Otimizada para SEO</h3>
-                <button
-                  onClick={() => handleCopyToClipboard(story.youtubePromo!.description, 'desc')}
-                  className="text-xs bg-red-600 hover:bg-red-700 text-white font-bold px-4 py-1.5 rounded transition-colors"
-                >
-                  {copiedField === 'desc' ? 'Copiado! ✓' : 'Copiar Descrição'}
-                </button>
-              </div>
-              <textarea
-                readOnly
-                value={story.youtubePromo.description}
-                className="w-full h-32 p-3 bg-slate-950 border border-slate-800 rounded font-sans text-xs text-slate-300 outline-none resize-none"
-              />
-            </div>
-
-            {/* Tags algoritmo */}
-            <div className="border-t border-slate-800 pt-6">
-              <div className="flex items-center justify-between mb-2">
-                <h3 className="font-heading text-lg text-yellow-400 font-bold">🏷️ Tags do Vídeo (Tags)</h3>
-                <button
-                  onClick={() => handleCopyToClipboard(story.youtubePromo!.tags.join(', '), 'tags')}
-                  className="text-xs bg-red-600 hover:bg-red-700 text-white font-bold px-4 py-1.5 rounded transition-colors"
-                >
-                  {copiedField === 'tags' ? 'Copiado! ✓' : 'Copiar Tags'}
-                </button>
-              </div>
-              <div className="flex flex-wrap gap-1.5 bg-slate-950 p-3 rounded border border-slate-800">
-                {story.youtubePromo.tags.map((tag, idx) => (
-                  <span key={idx} className="bg-slate-800 text-slate-300 text-xs px-2.5 py-1 rounded font-mono">
-                    #{tag}
-                  </span>
-                ))}
-              </div>
-            </div>
-          </div>
-        )}
-      </div>
-    );
+    return null;
   };
+
 
   // Limpeza do intervalo ao desmontar
   useEffect(() => {
@@ -719,10 +467,10 @@ const StoryReader: React.FC = () => {
                 setStory(found);
                 setSelectedVoice(found.voiceName || 'Kore');
                 setLoadError(false);
-                if (found.youtubePromo && found.youtubePromo.titles && found.youtubePromo.titles[0]) {
-                    setThumbnailTitle(found.youtubePromo.titles[0]);
+                if (found.youtubePromo) {
+                    setThumbnailTitle(extractShortHook(found));
                 } else {
-                    setThumbnailTitle(found.title);
+                    setThumbnailTitle(extractShortHook(found));
                 }
             } else {
                 if (attempts < 5) {
@@ -1122,8 +870,11 @@ const StoryReader: React.FC = () => {
                    
                    {/* NOVO ESTÚDIO DE CINEMA CLIENT-SIDE GRÁTIS */}
                    <div id="estudio-cinema-panel" className="w-full max-w-md mx-auto mb-6 p-6 rounded-2xl bg-cartoon-cream border-4 border-black shadow-cartoon text-center">
-                       <h2 className="font-heading text-3xl text-cartoon-purple mb-2">🎬 Estúdio de Cinema Kids!</h2>
-                       <p className="text-sm text-gray-700 mb-6 font-bold">Transforme seu livro em um desenho animado completo com narração, música de fundo e efeitos especiais!</p>
+                       <div className="inline-block bg-cartoon-yellow border-2 border-black px-3 py-0.5 rounded-full text-xs font-bold font-heading mb-2">
+                           ⚡ Cineasta Motion Engine (R$ 0,00)
+                       </div>
+                       <h2 className="font-heading text-3xl text-cartoon-purple mb-2">🎬 Estúdio História Viva!</h2>
+                       <p className="text-sm text-gray-700 mb-6 font-bold">Transforme seu livro em um desenho animado com câmera 3D Ken Burns, partículas mágicas e vozes sincronizadas!</p>
                        
                        <div className="flex flex-col gap-4">
                            <Button 
@@ -1133,9 +884,9 @@ const StoryReader: React.FC = () => {
                                     setCinemaInitialMode('playback');
                                     setIsCinemaOpen(true);
                                 }}
-                                className="w-full text-xl py-4 flex items-center justify-center gap-2 shadow-cartoon"
+                                className="w-full text-xl py-4 flex items-center justify-center gap-2 shadow-cartoon hover:scale-102 transition-transform"
                            >
-                                📺 Assistir Filme Interativo
+                                🍿 Assistir História Viva
                            </Button>
 
                            <Button 
@@ -1145,9 +896,9 @@ const StoryReader: React.FC = () => {
                                     setCinemaInitialMode('record');
                                     setIsCinemaOpen(true);
                                 }}
-                                className="w-full text-xl py-4 flex items-center justify-center gap-2 shadow-cartoon animate-pulse"
+                                className="w-full text-xl py-4 flex items-center justify-center gap-2 shadow-cartoon animate-pulse hover:scale-102 transition-transform"
                            >
-                                🎥 Gravar e Baixar Desenho (MP4)
+                                📥 Exportar História Viva (1080p)
                            </Button>
                        </div>
                    </div>
@@ -1301,13 +1052,11 @@ const StoryReader: React.FC = () => {
                         </div>
                     </div>
                 </Card>
-                {isAdmin && renderAdminPanel()}
                 </div>
             </div>
           </>
       )}
 
-      {isAdmin && <div className="mt-8 flex justify-center">{renderAdminPanel()}</div>}
       {isCinemaOpen && (
         <CinemaPlayer 
           story={story} 

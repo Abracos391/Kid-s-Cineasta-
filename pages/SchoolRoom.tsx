@@ -13,7 +13,7 @@ import { dbService } from '../services/dbService';
 const SchoolRoom: React.FC = () => {
   const navigate = useNavigate();
   const { i18n } = useTranslation();
-  const { user, refreshUser } = useAuth();
+  const { user, refreshUser, logout } = useAuth();
   
   const [avatars, setAvatars] = useState<Avatar[]>([]);
   const [schoolRoster, setSchoolRoster] = useState<SchoolMember[]>([]);
@@ -145,6 +145,9 @@ const SchoolRoom: React.FC = () => {
                     </button>
                     <button onClick={() => navigate('/')} className="text-white/80 hover:text-white underline font-bold px-4 py-2 text-sm text-left">
                         ← Voltar para Menu Principal
+                    </button>
+                    <button onClick={() => { logout(); navigate('/'); }} className="text-red-300 hover:text-red-400 underline font-bold px-4 py-2 text-sm text-left">
+                        🚪 Sair da Conta (Logout)
                     </button>
                 </div>
             </div>

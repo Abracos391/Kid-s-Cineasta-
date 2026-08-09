@@ -17,24 +17,37 @@ async function startServer() {
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
-  // API Route to upload/save base64 images
-  app.post("/api/upload-image", (req, res) => {
+  // Global CORS Middleware to prevent canvas tainting and download blocks
+  app.use((req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    if (req.method === 'OPTIONS') {
+      res.sendStatus(200);
+      return;
+    }
+    next();
+  });
+
+  // API Route to upload/save base64 audio/video media files with public URLs
+  app.post("/api/upload-media", (req, res) => {
     try {
-      const { base64Data, filename } = req.body;
+      const { base64Data, filename, fileType } = req.body;
       if (!base64Data) {
-         res.status(400).json({ error: "Missing base64Data" });
-         return;
+        res.status(400).json({ error: "Missing base64Data" });
+        return;
       }
 
-      // Strip content type header if present (e.g., "data:image/png;base64,")
       const matches = base64Data.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
       let dataBuffer: Buffer;
-      let ext = "png";
+      let ext = fileType === 'video' ? 'mp4' : 'wav';
 
       if (matches && matches.length === 3) {
         const mimeType = matches[1];
-        if (mimeType.includes("jpeg") || mimeType.includes("jpg")) ext = "jpg";
-        else if (mimeType.includes("webp")) ext = "webp";
+        if (mimeType.includes("mp4")) ext = "mp4";
+        else if (mimeType.includes("webm")) ext = "webm";
+        else if (mimeType.includes("wav")) ext = "wav";
+        else if (mimeType.includes("mp3") || mimeType.includes("mpeg")) ext = "mp3";
         dataBuffer = Buffer.from(matches[2], 'base64');
       } else {
         dataBuffer = Buffer.from(base64Data, 'base64');
@@ -42,24 +55,382 @@ async function startServer() {
 
       const safeFilename = filename 
         ? filename.replace(/[^a-zA-Z0-9.\-_]/g, '') 
-        : `image_${Date.now()}_${Math.floor(Math.random() * 10000)}.${ext}`;
+        : `media_${Date.now()}_${Math.floor(Math.random() * 10000)}.${ext}`;
 
       const filePath = path.join(uploadsDir, safeFilename);
       fs.writeFileSync(filePath, dataBuffer);
 
+      const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'http';
+      const host = req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3000';
+      const absoluteUrl = `${protocol}://${host}/uploads/${safeFilename}`;
+
+      console.log(`[Media Upload Server] Saved file: ${safeFilename} (${dataBuffer.length} bytes) -> ${absoluteUrl}`);
+
       res.json({ 
         success: true, 
         filename: safeFilename,
-        url: `/uploads/${safeFilename}`
+        relativeUrl: `/uploads/${safeFilename}`,
+        url: absoluteUrl
       });
     } catch (error: any) {
-      console.error("Upload error:", error);
+      console.error("Media Upload error:", error);
       res.status(500).json({ error: error.message });
     }
   });
 
-  // Serve saved uploads
-  app.use('/uploads', express.static(uploadsDir));
+  // API Route to proxy and cache remote images server-side (preventing CORS issues and timeout on external networks)
+  app.post("/api/cache-image", async (req, res) => {
+    try {
+      const { imageUrl, index } = req.body;
+      if (!imageUrl) {
+        res.status(400).json({ error: "Missing imageUrl" });
+        return;
+      }
+
+      // If it's already a local URL, just return it
+      if (imageUrl.startsWith("/") || imageUrl.includes("localhost") || imageUrl.includes("127.0.0.1") || imageUrl.includes(".run.app") || imageUrl.includes("onrender.com")) {
+        res.json({ success: true, url: imageUrl });
+        return;
+      }
+
+      console.log(`[Cache Image Server] Fetching remote image for cache: ${imageUrl}`);
+      const remoteResponse = await fetch(imageUrl);
+      if (!remoteResponse.ok) {
+        throw new Error(`Failed to fetch image from external source. Status: ${remoteResponse.status}`);
+      }
+
+      const arrayBuffer = await remoteResponse.arrayBuffer();
+      const dataBuffer = Buffer.from(arrayBuffer);
+      const ext = imageUrl.includes(".png") ? "png" : "jpg";
+      const safeFilename = `cached_story_img_${Date.now()}_${index || Math.floor(Math.random() * 1000)}.${ext}`;
+      const filePath = path.join(uploadsDir, safeFilename);
+      
+      fs.writeFileSync(filePath, dataBuffer);
+      console.log(`[Cache Image Server] Successfully cached to ${filePath}`);
+
+      res.json({
+        success: true,
+        filename: safeFilename,
+        url: `/uploads/${safeFilename}`
+      });
+    } catch (error: any) {
+      console.error("Cache remote image error:", error);
+      res.status(500).json({ error: error.message });
+    }
+  });
+
+  // API Route to generate Luma video
+  app.post("/api/generate-luma-video", async (req, res) => {
+    try {
+      const { imageUrl, prompt } = req.body;
+      if (!imageUrl) {
+        res.status(400).json({ error: "Missing imageUrl" });
+        return;
+      }
+
+      const apiKey = process.env.LUMA_API_KEY;
+      if (!apiKey || apiKey === "YOUR_LUMA_API_KEY_HERE" || apiKey === "") {
+        // Mock Sandbox Mode for Testing when API Key is missing
+        console.log("[Luma Proxy] No LUMA_API_KEY found, entering Sandbox Mock Mode");
+        const mockId = `mock_luma_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+        res.json({
+          success: true,
+          id: mockId,
+          sandbox: true,
+          message: "Luma API Key não configurada. Executando em modo de teste/simulação com vídeo de exemplo!"
+        });
+        return;
+      }
+
+      console.log(`[Luma Proxy] Initiating generation on Luma API with image: ${imageUrl}`);
+      const lumaResponse = await fetch("https://api.lumalabs.ai/dream-machine/v1/generations", {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${apiKey}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          prompt: prompt || "câmera lenta 3D com zoom suave e animação realista de desenho infantil",
+          keyframes: {
+            frame0: {
+              type: "image",
+              url: imageUrl
+            }
+          }
+        })
+      });
+
+      if (!lumaResponse.ok) {
+        const errText = await lumaResponse.text();
+        console.error(`[Luma Proxy] Luma API error: ${errText}`);
+        res.status(lumaResponse.status).json({ error: `Luma API Error: ${errText}` });
+        return;
+      }
+
+      const lumaData = await lumaResponse.json();
+      console.log("[Luma Proxy] Generation queued successfully:", lumaData);
+      res.json({
+        success: true,
+        id: lumaData.id,
+        sandbox: false,
+        state: lumaData.state
+      });
+    } catch (error: any) {
+      console.error("[Luma Proxy] Unexpected error:", error);
+      res.status(500).json({ error: error.message });
+    }
+  });
+
+  // API Route to debug/test Luma API key and status
+  app.get("/api/debug-luma", async (req, res) => {
+    try {
+      const apiKey = process.env.LUMA_API_KEY;
+      if (!apiKey || apiKey === "YOUR_LUMA_API_KEY_HERE" || apiKey === "") {
+        res.json({
+          configured: false,
+          status: "sandbox",
+          message: "A chave LUMA_API_KEY não foi configurada nas variáveis de ambiente (.env). O sistema está operando em Modo de Simulação (Sandbox)."
+        });
+        return;
+      }
+
+      console.log("[Luma Debug] Testing LUMA_API_KEY by fetching generations list...");
+      const lumaResponse = await fetch("https://api.lumalabs.ai/dream-machine/v1/generations?limit=1", {
+        method: "GET",
+        headers: {
+          "Authorization": `Bearer ${apiKey}`,
+          "Content-Type": "application/json"
+        }
+      });
+
+      const responseText = await lumaResponse.text();
+      let responseJson: any = null;
+      try {
+        responseJson = JSON.parse(responseText);
+      } catch (e) {}
+
+      if (lumaResponse.ok) {
+        res.json({
+          configured: true,
+          status: "active",
+          statusCode: lumaResponse.status,
+          message: "Sucesso! A chave de API do Luma AI é válida, está ativa e respondendo corretamente.",
+          details: responseJson || responseText
+        });
+      } else {
+        let customMsg = "Erro ao conectar com a API do Luma AI.";
+        if (lumaResponse.status === 401) {
+          customMsg = "A chave de API do Luma AI (LUMA_API_KEY) está incorreta, expirada ou não é válida.";
+        } else if (lumaResponse.status === 403) {
+          customMsg = "Acesso Negado (Erro 403 Forbidden). A sua chave de API (LUMA_API_KEY) foi recusada pela Luma Labs. Isso geralmente significa que: 1) A chave de API está inativa ou foi deletada, ou 2) A sua conta Luma não possui o plano de desenvolvedor/créditos de API ativos. Atenção: O plano de API de desenvolvedor é contratado separadamente da assinatura de consumidor do site comum da Luma AI. Acesse https://lumalabs.ai/dream-machine/api para recarregar seus créditos de API e gerar uma nova chave de acesso.";
+        } else if (lumaResponse.status === 402) {
+          customMsg = "A conta do Luma AI está sem saldo/créditos ou o pagamento falhou. Recarregue os créditos no painel da Luma.";
+        } else if (lumaResponse.status === 429) {
+          customMsg = "Limite de requisições excedido (Rate Limit) na API do Luma AI. Aguarde alguns instantes.";
+        }
+
+        res.json({
+          configured: true,
+          status: "error",
+          statusCode: lumaResponse.status,
+          message: customMsg,
+          details: responseJson || responseText
+        });
+      }
+    } catch (error: any) {
+      console.error("[Luma Debug] Unexpected error:", error);
+      res.json({
+        configured: true,
+        status: "exception",
+        message: `Falha de rede ou exceção ao contatar Luma AI: ${error.message}`
+      });
+    }
+  });
+
+  // API Route to check Luma video status
+  app.get("/api/luma-video-status/:id", async (req, res) => {
+    try {
+      const { id } = req.params;
+      
+      if (id.startsWith("mock_luma_")) {
+        // Mock progression for testing/sandbox
+        const elapsed = (Date.now() - parseInt(id.split("_")[2])) / 1000;
+        if (elapsed < 12) {
+          res.json({
+            id,
+            state: "generating",
+            progress: Math.min(95, Math.round((elapsed / 12) * 100))
+          });
+        } else {
+          // Cute animal animations for kids app mock
+          const mockVideos = [
+            "https://cdn.jsdelivr.net/gh/shotstack/test-media@main/videos/earth-spinning.mp4",
+            "https://cdn.jsdelivr.net/gh/shotstack/test-media@main/videos/skiing.mp4",
+            "https://cdn.jsdelivr.net/gh/shotstack/test-media@main/videos/drones.mp4",
+            "https://cdn.jsdelivr.net/gh/shotstack/test-media@main/videos/time-lapse.mp4"
+          ];
+          const seedIndex = parseInt(id.split("_")[3]) || 0;
+          const chosenMock = mockVideos[seedIndex % mockVideos.length];
+          res.json({
+            id,
+            state: "completed",
+            assets: {
+              video: chosenMock
+            }
+          });
+        }
+        return;
+      }
+
+      const apiKey = process.env.LUMA_API_KEY;
+      if (!apiKey) {
+        res.status(401).json({ error: "LUMA_API_KEY missing" });
+        return;
+      }
+
+      const lumaResponse = await fetch(`https://api.lumalabs.ai/dream-machine/v1/generations/${id}`, {
+        method: "GET",
+        headers: {
+          "Authorization": `Bearer ${apiKey}`,
+          "Content-Type": "application/json"
+        }
+      });
+
+      if (!lumaResponse.ok) {
+        const errText = await lumaResponse.text();
+        res.status(lumaResponse.status).json({ error: `Failed to check Luma status: ${errText}` });
+        return;
+      }
+
+      const lumaData = await lumaResponse.json();
+      res.json(lumaData);
+    } catch (error: any) {
+      console.error("[Luma Proxy] Status check error:", error);
+      res.status(500).json({ error: error.message });
+    }
+  });
+
+  // API Route for Shotstack Video Rendering
+  app.post("/api/shotstack/render", async (req, res) => {
+    try {
+      const apiKey = req.headers['x-api-key'] as string || process.env.SHOTSTACK_API_KEY || process.env.VITE_SHOTSTACK_API_KEY;
+      let { payload, env } = req.body;
+
+      if (!payload) {
+        res.status(400).json({ error: "Missing payload in body" });
+        return;
+      }
+
+      // Convert any relative URLs in payload to absolute public URLs
+      const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'http';
+      const host = req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3000';
+      const baseUrlHost = `${protocol}://${host}`;
+
+      let payloadStr = typeof payload === 'string' ? payload : JSON.stringify(payload);
+      // Replace relative "/uploads/" paths with full absolute URL "http(s)://domain/uploads/"
+      payloadStr = payloadStr.replace(/\\"\/uploads\//g, `\\"${baseUrlHost}/uploads/`);
+      payloadStr = payloadStr.replace(/"\/uploads\//g, `"${baseUrlHost}/uploads/`);
+
+      try {
+        payload = JSON.parse(payloadStr);
+      } catch {
+        // Keep string if parse fails
+      }
+
+      if (!apiKey || apiKey.includes('YOUR_KEY')) {
+        const mockId = `shotstack_sandbox_${Date.now()}_${Math.floor(Math.random() * 9999)}`;
+        res.json({
+          success: true,
+          message: "Shotstack API Key não configurada. Executando em modo de teste/sandbox!",
+          id: mockId,
+          sandbox: true,
+          payload
+        });
+        return;
+      }
+
+      const baseUrl = env === 'v1' ? 'https://api.shotstack.io/v1/render' : 'https://api.shotstack.io/stage/render';
+      console.log(`[Shotstack Proxy] Submitting render request to ${baseUrl}...`);
+
+      const shotstackRes = await fetch(baseUrl, {
+        method: 'POST',
+        headers: {
+          'x-api-key': apiKey.trim(),
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(payload)
+      });
+
+      const shotstackData = await shotstackRes.json();
+      if (!shotstackRes.ok) {
+        res.status(shotstackRes.status).json(shotstackData);
+        return;
+      }
+
+      res.json(shotstackData);
+    } catch (error: any) {
+      console.error("[Shotstack Proxy] Render error:", error);
+      res.status(500).json({ error: error.message });
+    }
+  });
+
+  // API Route to check Shotstack status
+  app.get("/api/shotstack/status/:id", async (req, res) => {
+    try {
+      const { id } = req.params;
+      const env = req.query.env === 'v1' ? 'v1' : 'stage';
+      const apiKey = req.headers['x-api-key'] as string || process.env.SHOTSTACK_API_KEY || process.env.VITE_SHOTSTACK_API_KEY;
+
+      if (id.startsWith("shotstack_sandbox_")) {
+        const created = parseInt(id.split("_")[2]) || Date.now();
+        const elapsed = (Date.now() - created) / 1000;
+        if (elapsed < 3) {
+          res.json({ status: "queued", progress: 20 });
+        } else if (elapsed < 8) {
+          res.json({ status: "rendering", progress: Math.min(95, Math.round((elapsed / 8) * 100)) });
+        } else {
+          res.json({
+            status: "done",
+            progress: 100,
+            url: "https://cdn.jsdelivr.net/gh/shotstack/test-media@main/videos/earth-spinning.mp4"
+          });
+        }
+        return;
+      }
+
+      if (!apiKey) {
+        res.status(401).json({ error: "Missing SHOTSTACK_API_KEY" });
+        return;
+      }
+
+      const baseUrl = env === 'v1' 
+        ? `https://api.shotstack.io/v1/render/${id}`
+        : `https://api.shotstack.io/stage/render/${id}`;
+
+      const shotstackRes = await fetch(baseUrl, {
+        method: 'GET',
+        headers: {
+          'x-api-key': apiKey.trim(),
+          'Content-Type': 'application/json'
+        }
+      });
+
+      const data = await shotstackRes.json();
+      res.json(data);
+    } catch (error: any) {
+      console.error("[Shotstack Proxy] Status check error:", error);
+      res.status(500).json({ error: error.message });
+    }
+  });
+
+  // Serve saved uploads with explicit CORS headers to prevent canvas tainting
+  app.use('/uploads', express.static(uploadsDir, {
+    setHeaders: (res) => {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', '*');
+    }
+  }));
 
   // Vite middleware for development
   if (process.env.NODE_ENV !== "production") {

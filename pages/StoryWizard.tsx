@@ -14,6 +14,14 @@ const StoryWizard: React.FC = () => {
   const navigate = useNavigate();
   const { i18n } = useTranslation();
   const { user, refreshUser } = useAuth();
+  const isAdmin = user && (
+    user.whatsapp === 'cineastakids.acao@gmail.com' ||
+    user.whatsapp === 'admin' ||
+    user.whatsapp?.includes('olivalexcelso') ||
+    user.name?.toLowerCase().includes('admin') ||
+    user.plan === 'enterprise'
+  );
+
   const [avatars, setAvatars] = useState<Avatar[]>([]);
   const [selectedAvatarIds, setSelectedAvatarIds] = useState<string[]>([]);
   const [theme, setTheme] = useState('');
@@ -24,7 +32,7 @@ const StoryWizard: React.FC = () => {
   const [isKeyLeaked, setIsKeyLeaked] = useState(false);
   const [selectedVoice, setSelectedVoice] = useState('Kore');
   const [selectedAspectRatio, setSelectedAspectRatio] = useState<'16:9' | '9:16'>('16:9');
-  const [selectedStyle, setSelectedStyle] = useState<'kids' | 'dynamic' | 'musical'>('kids');
+  const [selectedStyle, setSelectedStyle] = useState<'kids' | 'dynamic' | 'musical' | 'youtube'>('kids');
 
   useEffect(() => {
     const loadAvatars = async () => {
@@ -161,26 +169,31 @@ const StoryWizard: React.FC = () => {
         <h1 className="font-heading text-4xl md:text-5xl text-white text-stroke-black drop-shadow-md">
             Montando a Aventura 🗺️
         </h1>
-        {user?.plan === 'free' && (
-            <div className="bg-white border-2 border-black px-4 py-2 rounded-lg text-sm font-bold shadow-doodle flex flex-col items-end gap-1 transform rotate-1">
-                 <div className="text-xs text-gray-500 mb-1 uppercase tracking-wide">Seus Créditos (Mês)</div>
-                 <div className="flex items-center gap-3">
-                     <div className="text-right">
-                         <span className="block text-xs">🌟 Completa</span>
-                         <span className={`text-lg font-comic ${user.monthlyPremiumTrialUsed < 1 ? "text-green-600" : "text-gray-400"}`}>
-                             {1 - (user.monthlyPremiumTrialUsed || 0)}/1
-                         </span>
-                     </div>
-                     <div className="w-px h-8 bg-gray-300"></div>
-                      <div className="text-right">
-                         <span className="block text-xs">📝 Texto</span>
-                         <span className={`text-lg font-comic ${user.monthlyFreeUsed < 3 ? "text-blue-600" : "text-gray-400"}`}>
-                             {3 - (user.monthlyFreeUsed || 0)}/3
-                         </span>
-                     </div>
-                 </div>
-            </div>
-        )}
+        {isAdmin ? (
+          <div className="bg-gradient-to-r from-yellow-400 via-amber-500 to-orange-500 text-black border-4 border-black px-5 py-2.5 rounded-2xl text-center shadow-cartoon font-bold transform rotate-1 animate-pulse shrink-0">
+            <span className="text-xl mr-1">👑</span> Parceiro VIP / YouTube
+            <span className="block text-[10px] uppercase tracking-wider font-mono mt-0.5 text-gray-900">Histórias Ilimitadas (1 a 2 por dia liberadas!)</span>
+          </div>
+        ) : user?.plan === 'free' ? (
+          <div className="bg-white border-2 border-black px-4 py-2 rounded-lg text-sm font-bold shadow-doodle flex flex-col items-end gap-1 transform rotate-1">
+               <div className="text-xs text-gray-500 mb-1 uppercase tracking-wide">Seus Créditos (Mês)</div>
+               <div className="flex items-center gap-3">
+                   <div className="text-right">
+                       <span className="block text-xs">🌟 Completa</span>
+                       <span className={`text-lg font-comic ${user.monthlyPremiumTrialUsed < 1 ? "text-green-600" : "text-gray-400"}`}>
+                           {1 - (user.monthlyPremiumTrialUsed || 0)}/1
+                       </span>
+                   </div>
+                   <div className="w-px h-8 bg-gray-300"></div>
+                    <div className="text-right">
+                       <span className="block text-xs">📝 Texto</span>
+                       <span className={`text-lg font-comic ${user.monthlyFreeUsed < 3 ? "text-blue-600" : "text-gray-400"}`}>
+                           {3 - (user.monthlyFreeUsed || 0)}/3
+                       </span>
+                   </div>
+               </div>
+          </div>
+        ) : null}
       </div>
 
       <div className="grid md:grid-cols-2 gap-8 md:gap-12 items-start">
@@ -338,6 +351,7 @@ const StoryWizard: React.FC = () => {
               <div className="grid grid-cols-1 gap-2">
                 {[
                   { value: 'kids', label: '🎭 Padrão Kids (Retenção)', desc: 'Narrativa clássica com suspense lúdico, humor e lições sociais ou de vida.' },
+                  { value: 'youtube', label: '🚀 YouTube Viral (CTR & Retenção Máxima)', desc: 'Arco de altíssimo engajamento: ganchos rápidos nos primeiros 10 segundos, frases ultra-curtas de locução rápida, sugestões de efeitos sonoros [SFX] na narração e quebra da quarta parede no meio do vídeo!' },
                   { value: 'dynamic', label: '⚡ Reels Dinâmico (Facebook/TikTok)', desc: 'Estrutura acelerada com gancho imediato, ação frenética em escalada, climax e efeitos visuais/sonoros.' },
                   { value: 'musical', label: '🎵 Fábrica de Musicais (Broadway)', desc: 'Os personagens dialogam em prosa e rompem em cantoria alegre com estrofes rimadas!' }
                 ].map((v) => {
@@ -346,7 +360,7 @@ const StoryWizard: React.FC = () => {
                     <button
                       key={v.value}
                       type="button"
-                      onClick={() => setSelectedStyle(v.value as 'kids' | 'dynamic' | 'musical')}
+                      onClick={() => setSelectedStyle(v.value as 'kids' | 'dynamic' | 'musical' | 'youtube')}
                       className={`relative flex flex-col items-start justify-center p-3 rounded-xl border-2 transition-all duration-150 cursor-pointer text-left w-full ${
                         isSel 
                           ? 'bg-cartoon-yellow text-black border-black scale-102 shadow-cartoon' 

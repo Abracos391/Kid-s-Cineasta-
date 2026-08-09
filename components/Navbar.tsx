@@ -181,9 +181,12 @@ const UserSection: React.FC<{ user: any, logout: () => void, isMobile?: boolean,
     <div className={`flex ${isMobile ? 'flex-col items-center gap-4 w-full' : 'items-center gap-3'}`}>
       <button 
         onClick={() => { logout(); if(onClick) onClick(); }} 
-        className="bg-red-400 text-white px-3 py-1.5 rounded-lg border-2 border-black font-bold hover:bg-red-500 transition-colors text-sm"
+        className={`bg-red-500 hover:bg-red-600 text-white px-4 py-1.5 rounded-lg border-2 border-black font-bold transition-all shadow-sm ${
+          isMobile ? 'w-full text-lg py-3 flex items-center justify-center gap-2' : 'text-sm flex items-center gap-1.5'
+        }`}
       >
-        {t('nav.logout')}
+        <span>🚪</span>
+        <span>{t('nav.logout')}</span>
       </button>
     </div>
   );

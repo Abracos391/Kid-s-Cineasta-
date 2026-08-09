@@ -31,6 +31,7 @@ export interface StoryChapter {
   visualDescription: string;
   generatedImage?: string; 
   generatedAudio?: string; 
+  lumaVideoUrl?: string; 
 }
 
 export interface YoutubePromo {
@@ -39,6 +40,7 @@ export interface YoutubePromo {
   tags: string[];
   thumbnailPrompt: string; // Detalhado para criar capa no gerador
   thumbnailIdea: string;   // Dicas de layout e headlines para o Canva
+  thumbnailText?: string;  // Texto curto de alto impacto de 2 a 4 palavras
 }
 
 export interface Story {
@@ -51,12 +53,26 @@ export interface Story {
   isPremium?: boolean;
   isEducational?: boolean; 
   voiceName?: string;
-  style?: 'kids' | 'dynamic' | 'musical';
+  style?: 'kids' | 'dynamic' | 'musical' | 'youtube';
   
   educationalGoal?: string;
   bnccCode?: string;
   youtubePromo?: YoutubePromo; // Metadados do YouTube exclusivos do administrador
   videoAspectRatio?: '16:9' | '9:16';
+  animateDiffConfig?: {
+    model: string;
+    motionModule: string;
+    totalFrames: number;
+    fps: number;
+    closeLoop: string;
+    motionLora: string;
+    motionLoraWeight: number;
+    controlNetPreprocessor: string;
+    controlNetModel: string;
+    promptPrefix: string;
+    promptSuffix: string;
+    keyframes: { frame: number; prompt: string }[];
+  };
 }
 
 export enum AppStatus {

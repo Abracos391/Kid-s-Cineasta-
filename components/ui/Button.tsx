@@ -39,6 +39,7 @@ const Button: React.FC<ButtonProps> = ({
 
   return (
     <button 
+      type={props.type || "button"}
       className={`${baseStyles} ${shapeStyles} ${variants[variant]} ${sizes[size]} ${pulse ? 'animate-pulse' : ''} ${className}`}
       disabled={loading || disabled}
       {...props}

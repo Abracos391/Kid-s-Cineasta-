@@ -48,6 +48,25 @@ const handleGenAIError = (error: any) => {
   throw new Error("Ocorreu um erro na comunicação com a IA. Tente novamente.");
 };
 
+// --- HELPER DE LIMPEZA E SANITIZAÇÃO DE TEXTO (DIRETRIZ CINEASTA KIDS) ---
+/**
+ * Remove completamente tags de bastidores, [SFX:...], direções de cena [Câmera...],
+ * anotações técnicas e metadados indesejados para manter a tela e áudio 100% limpos.
+ */
+export const sanitizeScriptText = (text?: string): string => {
+  if (!text) return '';
+  return text
+    // Remove tags entre colchetes como [SFX: ...], [TADA!], [Câmera aproxima], [Som de buzina], etc.
+    .replace(/\[\s*(?:SFX|sfx|Fx|FX|Câmera|Camera|Som|Efeito|Áudio|Audio|Tada|TADA|Direction|Nota|Trilha)[^\]]*\]/gi, '')
+    .replace(/\[[^\]]*\]/g, '') // Remove quaisquer outros colchetes de instruções
+    // Remove marcadores de canto como 🎵 (Cantando):
+    .replace(/🎵\s*\([^)]*\):?/gi, '')
+    .replace(/\([^)]*cantando[^)]*\):?/gi, '')
+    // Remove múltiplos espaços e quebras de linha em excesso
+    .replace(/\s+/g, ' ')
+    .trim();
+};
+
 // --- HELPER DE PARSING ---
 const cleanAndParseJSON = (text: string | undefined): any => {
   if (!text) throw new Error("A IA retornou uma resposta vazia.");
@@ -70,7 +89,7 @@ const cleanAndParseJSON = (text: string | undefined): any => {
 export const analyzeFaceForAvatar = async (base64Image: string, characterName: string = ''): Promise<string> => {
   try {
     const response = await ai.models.generateContent({
-      model: 'gemini-3.5-flash',
+      model: 'gemini-3.6-flash',
       contents: {
         parts: [
           { inlineData: { mimeType: 'image/jpeg', data: base64Image } },
@@ -87,12 +106,12 @@ ANALYSIS GUIDELINES:
    - Head details: beak, snout, horns, hair, comb (crista), ears.
    - Clothing & Accessories: description of any garments, overalls, hats, glasses, or items they are holding (like paintbrushes, paint palettes, etc.).
 3. STYLE & PERSPECTIVE: The description must be optimized for generating a polished, cinematic 3D CGI character.
+4. STRICT CONSTRAINT: Zero text, no letters, no words, no logos, no watermark, no captions, clean background without residual prompt text.
 
 Output ONLY a continuous, detailed English description, optimized to be used directly as an image generation prompt. Do NOT include any intro or conversational text.` }
         ]
       }
     });
-    // Access generated text using the property .text (not a method).
     return response.text || "Cute cartoon character";
   } catch (error) {
     console.error("AnalyzeFace falhou, usando fallback.", error);
@@ -104,7 +123,7 @@ Output ONLY a continuous, detailed English description, optimized to be used dir
 };
 
 export const generateCaricatureImage = async (description: string): Promise<string> => {
-  const prompt = `cute 3d disney pixar character, ${description}, white background, soft lighting, 4k`;
+  const prompt = `cute 3d disney pixar character, ${description}, white background, soft lighting, 4k, clean composition. STRICT CONSTRAINT: Absolutely ZERO text, no letters, no words, no logos, no watermark, no captions, pure visual art`;
   
   try {
     const response = await ai.models.generateContent({
@@ -117,7 +136,6 @@ export const generateCaricatureImage = async (description: string): Promise<stri
       }
     });
 
-    // Fixed: Iterate through response parts to identify the correct image part.
     for (const part of response.candidates?.[0]?.content?.parts || []) {
       if (part.inlineData) {
         return `data:image/png;base64,${part.inlineData.data}`;
@@ -132,7 +150,7 @@ export const generateCaricatureImage = async (description: string): Promise<stri
 };
 
 export const generateChapterIllustration = async (visualDescription: string, charactersDescription: string = '', aspectRatio: '16:9' | '9:16' = '16:9'): Promise<string> => {
-  const prompt = `children book illustration, vector art, colorful, cute, flat style, ${visualDescription}, featuring ${charactersDescription}`;
+  const prompt = `children book illustration, vibrant 3d pixar style, colorful, cute, highly detailed cinematic lighting, ${visualDescription}, featuring ${charactersDescription}. STRICT CONSTRAINT: Pure visual illustration. Absolutely ZERO text, no letters, no words, no logos, no watermark, no captions, no residual prompt text or vector coordinates`;
   
   try {
     const response = await ai.models.generateContent({
@@ -140,12 +158,11 @@ export const generateChapterIllustration = async (visualDescription: string, cha
       contents: [{ parts: [{ text: prompt }] }],
       config: {
         imageConfig: {
-          aspectRatio: aspectRatio === '9:16' ? '3:4' : '16:9' // Using '3:4' or '9:16' as supported by Gemini 3.1 Image
+          aspectRatio: aspectRatio === '9:16' ? '3:4' : '16:9'
         }
       }
     });
 
-    // Fixed: Iterate through response parts to identify the correct image part.
     for (const part of response.candidates?.[0]?.content?.parts || []) {
       if (part.inlineData) {
         return `data:image/png;base64,${part.inlineData.data}`;
@@ -162,8 +179,7 @@ export const generateChapterIllustration = async (visualDescription: string, cha
 };
 
 export const generateYoutubeThumbnailImage = async (thumbnailPrompt: string, charactersDescription: string = ''): Promise<string> => {
-  // Solicitamos um fundo limpo de impacto, sem textos gerados por IA para evitar letras distorcidas.
-  const prompt = `A highly engaging professional YouTube thumbnail background, vibrant colors, epic dramatic lighting, highly detailed 3D Pixar style, featuring ${charactersDescription}. The scene is: ${thumbnailPrompt}. The composition is clean, high contrast, perfect for YouTube Kids. Please DO NOT write any text, letters, or logos on the image itself, keep the composition clean for overlays.`;
+  const prompt = `A highly engaging professional YouTube thumbnail background, vibrant colors, epic dramatic lighting, highly detailed 3D Pixar style, featuring ${charactersDescription}. The scene is: ${thumbnailPrompt}. The composition is clean, high contrast, perfect for YouTube Kids. STRICT CONSTRAINT: Absolutely ZERO text, no letters, no words, no logos, no watermark, no captions on the image itself, keep composition completely clean for external overlays.`;
   
   try {
     const response = await ai.models.generateContent({
@@ -171,7 +187,7 @@ export const generateYoutubeThumbnailImage = async (thumbnailPrompt: string, cha
       contents: [{ parts: [{ text: prompt }] }],
       config: {
         imageConfig: {
-          aspectRatio: "16:9" // Capas do YouTube são obrigatoriamente 16:9
+          aspectRatio: "16:9"
         }
       }
     });
@@ -185,7 +201,6 @@ export const generateYoutubeThumbnailImage = async (thumbnailPrompt: string, cha
   } catch (error) {
     console.error("Gemini Thumbnail Gen failed:", error);
     const seed = Math.floor(Math.random() * 99999);
-    // Flux do Pollinations é fantástico para gerar miniaturas coloridas!
     return `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=1280&height=720&seed=${seed}&nologo=true&model=flux`;
   }
 };
@@ -232,7 +247,7 @@ export const generateStory = async (
   theme: string, 
   characters: Avatar[], 
   language: string = 'pt-BR', 
-  style: 'kids' | 'dynamic' | 'musical' = 'kids'
+  style: 'kids' | 'dynamic' | 'musical' | 'youtube' = 'kids'
 ): Promise<{ title: string, chapters: StoryChapter[], youtubePromo?: any }> => {
   const charContext = characters.map(c => `${c.name} (${c.description})`).join("; ");
   const languageName = getLanguageName(language);
@@ -240,86 +255,147 @@ export const generateStory = async (
   let styleInstructions = "";
   if (style === 'dynamic') {
     styleInstructions = `
-    ESTRUTURA DE HISTÓRIA DINÂMICA (Inspirado em Reels de Alto Impacto / Vídeos Curtos de Alta Retenção):
-    Objetivo: Criar uma história curta e envolvente, com ritmo acelerado e foco em ação visual e sonora, ideal para formatos de vídeo curtos (ex: Reels, TikTok).
-    Siga rigidamente estes elementos essenciais distribuídos em 4 capítulos de ritmo veloz:
+    ESTRUTURA DE HISTÓRIA DINÂMICA (Inspirado em Reels/TikTok de Altíssima Retenção & PNL Aplicada):
+    Objetivo: Criar uma história curta com ritmo veloz, recheada de âncoras sensoriais (Visual, Auditiva e Cinestésica - VAK) e comandos implícitos de foco.
     
-    - Capítulo 1 (CENÁRIO INICIAL & O GANCHO):
-      * Descreva uma situação inicial chocante, curiosa ou engraçada que chame a atenção imediatamente nos primeiros 3 segundos. Ex: "Um quarto perfeitamente arrumado, mas com um objeto estranho fora do lugar..."
-      * Apresente o Personagem Principal proativo com características marcantes e expressivas (Ex: um pequeno monstro curioso de olhos gigantes e energia inesgotável).
+    - Capítulo 1 (O GANCHO SENSORIAL NEURAL - Primeiros 3 segundos):
+      * Comece IMEDIATAMENTE com uma exclamação, som ou pergunta que force o cérebro a prestar atenção (Ex: "OUVIU ISSO?! 💥 Um barulho misterioso estalou no escuro...").
+      * Descreva o personagem de forma highly visual e tátil (Ex: "as orelhas do [Personagem] tremeram de curiosidade").
+      * Abra uma "Alça de Curiosidade" (Open Loop): "Algo inacreditável estava prestes a acontecer ali..."
       
-    - Capítulo 2 (AÇÃO EM ESCALADA - A "BAGUNÇA"):
-      * Uma sequência de ações rápidas, cômicas e visuais que progridem em intensidade. Pense em "cortes rápidos" entre as cenas.
-      * Use verbos de ação e descrições ricas em movimento (Ex: o personagem salta, joga o objeto pra cima, que ricocheteia, derruba livros, etc.).
+    - Capítulo 2 (O DESAFIO INTEGRADO & AÇÃO EM ESCALADA):
+      * Desenvolva a ação com ritmo frenético e cortes visuais rápidos.
+      * Use verbos de ação fortes e onomatopeias expressivas ("Zuum!", "Crash!", "Plim!").
+      * Apresente o dilema de aprendizado ou lição prática do tema "${theme}" de forma rápida e instigante, mostrando que o personagem precisa aprender algo AGORA para resolver a situação.
       
-    - Capítulo 3 (O CLÍMAX / PONTO ALTO):
-      * O ponto de maior intensidade e pico da ação cômica, onde a "bagunça" atinge seu auge.
-      * Inclua elementos visuais chave (cores vibrantes, movimentos engraçados, expressões faciais exageradas) e sugira efeitos sonoros marcantes (como "boing", "crash", "whoosh", "plim").
+    - Capítulo 3 (O CLÍMAX COGNITIVO / PONTO DE EXPLOSÃO):
+      * O momento de maior intensidade emocional e humor.
+      * O personagem usa a lição ou faz algo super divertido que gera a grande reviravolta visual e sonora.
       
-    - Capítulo 4 (RESOLUÇÃO RÁPIDA & CALL TO ACTION - CTA):
-      * Apresente um desfecho curto, engraçado e impactante (Ex: o monstro exausto caindo em almofadas).
-      * Termine a última linha com um gancho de interação de alto engajamento (Ex: "Qual foi a sua maior bagunça? Compartilhe!" ou "A vida é mais divertida com um pouco de caos!").
+    - Capítulo 4 (FECHAMENTO DO LOOP & CHAMADA DE ALTA ADRENALINA):
+      * Resolva a situação com muito humor e diversão.
+      * Termine a última linha com um desafio interativo de escolha polarizada para forçar comentários e engajamento das crianças (Ex: "E você, se pudesse ter esse poder, salvaria o mundo voando como um foguete ou correndo como o vento? Escreve aqui embaixo!").
+    `;
+  } else if (style === 'youtube') {
+    styleInstructions = `
+    ESTRUTURA DE ROTEIRO EXTREMAMENTE OTIMIZADA PARA YOUTUBE (Foco Absoluto em Altíssimo CTR e Retenção de Audiência - Ritmo Rápido e Cativante):
+    Objetivo: Roteiro feito sob medida para reter crianças de 3 a 10 anos, gerando ganchos imediatos, quebras de padrão a cada 3-5 segundos, sonoridade imersiva e interatividade precoce.
+
+    - Capítulo 1: O HOOK ULTRA-VELOZ & QUEBRA DE EXPECTATIVA (0s - 10s):
+      * PROIBIDO começar de forma contemplativa ou com "Era uma vez". Comece no MEIO de uma ação chocante, um segredo revelado ou um barulho engraçado!
+      * Exemplo de Hook: "NÃO ABRA ESSA PORTA! 🚪 O [Personagem] gritou desesperado quando tudo começou a flutuar na cozinha..." ou "O segredo foi revelado! O [Personagem] descobriu que..."
+      * Insira imediatamente uma onomatopeia expressiva ("UAU!", "BOOM!", "OPS!") e uma sugestão de som na história (Ex: "[SFX: Som de alarme maluco ou buzina]").
+      * Abra um "Loop de Curiosidade" irresistível: uma pergunta ou mistério sobre o tema "${theme}" que será respondido somente no clímax do vídeo.
+
+    - Capítulo 2: SUSPENSE COGNITIVO, FRASES CURTAS & RITMO DE CORTES:
+      * Use frases curtíssimas (máximo de 5 a 8 palavras por frase) para manter um ritmo acelerado na locução e facilitar legendas dinâmicas/cinéticas palavra-por-palavra na tela.
+      * Cada frase deve descrever uma ação nítida, expressão facial exaggerated de desenho animado ou uma mudança sensorial rápida.
+      * Inclua sugestões diretas de efeitos sonoros marcantes entre colchetes na narração para aumentar a retenção auditiva (Ex: "[SFX: Passos rápidos de corrida]", "[SFX: Escorregão engraçado]", "[SFX: Trombeta]").
+
+    - Capítulo 3: INTERAÇÃO PRECOCE & PARTICIPAÇÃO DO ESPECTADOR (Quebra de Quarta Parede):
+      * Não espere o final para engajar! Faça os personagens romperem a quarta parede e falarem diretamente com as crianças no meio do clímax (Ex: "Espera aí! Você viu onde o objeto correu?! Aponta o dedo na tela rápido! Onde ele está?!").
+      * Descreva cenas visuais muito loucas, dinâmicas e com rotações de câmera ou closes cômicos de suspense.
+
+    - Capítulo 4: REVELAÇÃO EXTREMAMENTE SATISFATÓRIA, LIÇÃO DE VIDA & ENGANJAMENTO DE COMENTÁRIOS:
+      * O mistério é resolvido de forma engraçada e rápida. O aprendizado da lição pedagógica ("${theme}") serve como o "superpoder secreto" que salvou o dia.
+      * Termine a ÚLTIMA LINHA com uma pergunta de escolha polarizada hilária que COMPRE a resposta imediata da criança no campo de comentários (Ex: "E você? Se pudesse salvar o dia, preferiria ter um super-sopro congelante ou um super-pulo de elástico? Responde rápido nos comentários para o algoritmo explodir!").
     `;
   } else if (style === 'musical') {
     styleInstructions = `
-    ESTRUTURA DE FÁBRICA DE MUSICAIS (Estilo clássico da Broadway e filmes antigos):
-    A história deve ser contada como um musical alegre e vibrante de 4 capítulos. Os personagens conversam em prosa curta e depois rompem em cantoria alegre com rimas cativantes e ritmo acentuado!
+    ESTRUTURA DE MUSICAL PEDAGÓGICO DE ENGANJAMENTO (Broadway Kids & Rítmica Rápida):
+    A história deve ser contada como um musical alegre de 4 capítulos. Os personagens alternam entre diálogos divertidos e versos rimados altamente rítmicos que ativam a área auditiva cerebral.
     Adicione notas musicais e marcadores como "🎵 (Cantando):" no início das estrofes cantadas.
     
-    - Capítulo 1 (DIÁLOGO & INTRODUÇÃO MUSICAL):
-      * Os personagens começam conversando em prosa sobre o tema "${theme}".
-      * Em seguida, rompem em um número musical animado, rítmico e rimado que introduz a aventura com alegria!
+    - Capítulo 1 (INTRODUÇÃO SENSORIAL & RITMO MÁGICO):
+      * Inicie com um ritmo contagiante em prosa e logo rompa em um refrão musical inusitado que lança uma pergunta enigmática sobre o tema "${theme}".
       
-    - Capítulo 2 (MISTÉRIO & CONFLITO EM VERSOS):
-      * O conflito da história começa a aparecer. Os personagens tentam resolvê-lo enquanto cantam solos ou duetos engraçados.
-      * Termine com um cliffhanger de suspense musical instigante.
+    - Capítulo 2 (O DUETO DO MISTÉRIO / CONFLITO EM RIMA):
+      * Os personagens cantam versos rápidos com rimas divertidas e perguntas instigantes.
+      * Deixe uma "pergunta no ar" no final da canção deste capítulo, criando o suspense perfeito para o próximo.
       
-    - Capítulo 3 (GRANDE CLÍMAX DE CANÇÃO E DANÇA):
-      * O ponto alto da história onde a canção mais forte e as rimas mais divertidas são cantadas em coro.
-      * Descreva a dança, coreografia e alegria visual dos personagens na "visualDescription".
+    - Capítulo 3 (O GRANDE CORO DO CLÍMAX):
+      * A canção atinge o ápice com um ritmo cativante e de fácil fixação.
+      * Descreva na "visualDescription" uma dança cômica, cheia de movimentos exagerados e cores vivas.
       
-    - Capítulo 4 (GRANDE FINALE & REFRÃO DE CTA):
-      * Os personagens terminam a canção com uma lição feliz e brilhante.
-      * A última linha deve ser um refrão interativo cantado que convida o espectador a cantar ou responder (Ex: "🎵 Cante conosco e diga lá no final: qual é a sua brincadeira musical? 🎵").
+    - Capítulo 4 (GRANDE FINALE & REFRÃO DE INTERAÇÃO):
+      * Conclua a canção coroando o aprendizado com uma mensagem brilhante.
+      * A última linha DEVE ser um refrão rimado que desafie o espectador a cantar ou responder algo inusitado (Ex: "🎵 Cante conosco e responda no final: o que você faria nessa floresta musical? 🎵").
     `;
   } else {
     styleInstructions = `
-    ESTRUTURA DE RETENÇÃO DO ROTEIRO PADRÃO KIDS (4 capítulos obrigatórios):
-    - Capítulo 1 (O GANCHO INICIAL): Comece o texto imediatamente com uma pergunta super intrigante ou uma cena chocante e curiosa que prenda o olhar e o ouvido nos primeiros 5 segundos (evite "Era uma vez" genérico, use curiosidade imediata!).
-    - Capítulo 2 (O MISTÉRIO CRESCENTE): Desenvolva o conflito com ritmo veloz. Termine esse capítulo com um gancho/cliffhanger que deixa a criança louca para ouvir o que acontece a seguir.
-    - Capítulo 3 (O CLÍMAX DIVERTIDO): A reviravolta mais expressiva, engraçada ou emocionante da história, onde a lição ou humor se chocam.
-    - Capítulo 4 (A RESOLUÇÃO E CTA): Feche a história de forma gratificante e termine a ÚLTIMA LINHA com um gancho de ação (CTA) super interativo e estimulante para as crianças responderem ou comentarem (ex: "E você, o que faria se...? Conta pra mim nos comentários!").
+    ESTRUTURA DE RETENÇÃO PSICOLÓGICA PADRÃO KIDS (Fórmula de Ouro Viral - Cineasta Kids):
+    Siga este arco de 4 etapas baseado na análise dos vídeos de maior sucesso do segmento infantil (25k-77k views):
+    
+    - Capítulo 1 (GANCHO MAGNÉTICO E INTERRUPÇÃO DE PADRÃO - 00:00 a 00:15s):
+      * NUNCA comece com clichês como "Era uma vez" ou descrições passivas.
+      * Inicie imediatamente nos primeiros 5 a 10 segundos com a apresentação do conflito/resistência do personagem ou elemento central de desejo (ex: recusa a estudar, queijo gigante no alto da árvore, acordar um leão adormecido).
+      * Inclua uma pergunta provocativa, fala cômica ou interrupção de padrão direta com o espectador ("Estudar hoje? Nem pensar!", "Olho vivo, amiguinhos!", "Você já viu um peixe com medo de água?").
+      * Instale um "Open Loop" (Alça de Curiosidade): plante um mistério/dúvida intrigante sobre o tema "${theme}".
+      
+    - Capítulo 2 (CONFLITO DIVERTIDO E TROCA DE CENAS RÁPIDAS - 00:15 a 01:15s):
+      * O personagem tenta resolver a situação com trapalhadas cômicas, atalhos engraçados ou elogios exagerados.
+      * Mantenha frases curtas, ritmo ágil com trocas de cena/perspectiva frequentes (cortes visuais a cada 3-5s com onomatopeias e reações faciais exaggerated).
+      * Termine com um "Cliffhanger" (suspense eletrizante): um momento de grande expectativa antes da virada.
+      
+    - Capítulo 3 (CLÍMAX / VIRADA E REVELAÇÃO DO LOOP - 01:15 a 01:50s):
+      * O momento de maior impacto visual e emocional onde o mistério é resolvido. O aprendizado pedagógico do tema "${theme}" é o "superpoder" ou a chave de ouro que resolve o problema.
+      * Exiba superação com humor, gratificação visual e tom lúdico acolhedor.
+      
+    - Capítulo 4 (RESOLUÇÃO SATISFATÓRIA & CALL TO ACTION INTERATIVO - 01:50 a 02:15s):
+      * Feche o arco narrativo gerando clima de alívio e bem-estar (recompensa dopaminérgica e valores morais seguros para os pais).
+      * Termine a ÚLTIMA LINHA com um Call To Action (CTA) interativo perguntando a opinião da criança e convidando a se inscrever no canal (Ex: "E você, amiguinho? O que faria se estivesse lá? Deixe seu like e se inscreva no Cineasta Kids!").
     `;
   }
 
   const prompt = `
-    Crie uma história infantil curta de EXTREMA RETENÇÃO e ENGAJAMENTO (Padrão de Roteiro Psicológico viral do YouTube Kids), alegre, carismática e engraçada.
-    Tema ou Lição de Vida: "${theme}".
+    DIRETIVA MESTRE DE PRODUÇÃO ("CINEASTA KIDS"):
+    Atue como um Diretor Sênior de Animação Infantil e Especialista em Retenção de Audiência para plataformas de formato curto (Shorts, Reels, TikTok e YouTube Kids).
+    Sua missão é gerar roteiros, legendas e comandos visuais para o canal "Cineasta Kids" com rigor técnico absoluto, zero contaminação de bastidores e controle rígido sobre elementos textuais.
+
+    1. REGRA ABSOLUTA DE PROIBIÇÃO DE TEXTO E ROTEIRO NA TELA:
+    - Nenhuma frase, parágrafo ou texto de narração pode conter tags de bastidores, metadados ou marcações técnicas.
+    - É TERMINANTEMENTE PROIBIDO incluir tags de roteiro, comandos de direção, notas de edição ou marcadores de som como [SFX: ...], [TADA!], [Câmera aproxima], [Música alegre], etc. dentro do texto falado (text). O texto deve ser 100% locução fluida e natural.
+    - O texto narrado deve ser puramente a fala/diálogo expressivo.
+
+    2. ARQUITETURA DE RETENÇÃO E ENGAJAMENTO (PRIMEIROS 3 SEGUNDOS):
+    - Hook Imediato: O primeiro capítulo DEVE iniciar obrigatoriamente nos primeiros 3 segundos com um gatilho de curiosidade extrema, proibição ou dilema visual (ex: "Não toque neste botão!", "O mistério da mochila proibida", "Segura essa!").
+    - Ritmo Acelerado: Conduza a ação com cortes e mudanças de perspectiva dinâmicas a cada 2 a 3 segundos.
+    - Interação Ativa: Inclua na metade da história (Capítulo 2 ou 3) pelo menos um ponto de interatividade onde a criança seja convidada a uma ação física simples (ex: "Aponte o dedo na tela rápido!", "Toque na estrela mágica!").
+
+    3. CONSISTÊNCIA DE PERSONAGEM E QUALIDADE VISUAL:
+    - VisualDescription DEVE ser em Inglês, ultra detalhado no estilo 3D Pixar, com descrição consistente dos personagens.
+    - RESTRIÇÃO RIGOROSA DE IMAGEM: "Zero text, no words, no letters, no logos, no watermark, no captions, pure visual art".
+
+    4. ESTRUTURA NARRATIVA E CTA:
+    - Arco de fábula moderna com conflito lúdico e lição pedagógica prática sobre "${theme}".
+    - O último capítulo DEVE encerrar na última linha com uma pergunta aberta e polarizada nos últimos 2 segundos, estimulando diretamente a seção de comentários (ex: "E você? Escolheria a asa de fogo ou a capa invisível? Deixe seu comentário aqui embaixo!").
+
+    Tema central e lição didática de vida: "${theme}".
     Personagens principais: ${charContext}.
     Estilo Selecionado: "${style}".
     
     ${styleInstructions}
 
-    Diretrizes de Tom e Conteúdo:
-    - O tom deve ser alegre, caloroso e cativante, excelente para ler em voz alta com entusiasmo.
-    - Se o tema for uma lição pedagógica/social, ensine-a de forma lúdica, engraçada e segura, SEM traumatizar ou assustar. Mostre os personagens agindo com criatividade e esperteza.
-    - Cada capítulo deve ser curto (3-5 frases), mantendo o ritmo de vídeo dinâmico.
-
-    PROMOÇÃO DO YOUTUBE (youtubePromo) - EXCLUSIVO DO ADMINISTRADOR:
-    Gere também metadados de divulgação profissionais com foco em SEO e Altíssimo CTR (Taxa de Cliques):
-    - titles: 3 opções de títulos altamente instigantes e clicáveis (ex: usando termos chamativos em letras maiúsculas, contradições lúdicas, ou suspense engraçado). Exemplo: "CELULAR: VILÃO OU MOCINHO?".
-    - description: Uma descrição do vídeo altamente persuasiva contendo uma sinopse cativante, timestamps fictícios estruturando o vídeo e hashtags estratégicas.
-    - tags: 8 a 12 palavras-chave super relevantes para o algoritmo infantil e familiar do YouTube.
-    - thumbnailPrompt: Um prompt em inglês ultra detalhado para IA geradora de imagens criar uma capa/thumbnail espetacular (estilo 3D Pixar, expressões de choque ou alegria exageradas, cores brilhantes e fundo contrastante).
-    - thumbnailIdea: Instruções em português de layout e texto chamativo de impacto para adicionar à capa usando o Canva.
+    PROMOÇÃO DO YOUTUBE (youtubePromo) - EXCLUSIVO DO ADMINISTRADOR (ALTO CTR PARA REATIVAR VISUALIZAÇÕES):
+    Gere metadados de divulgação magnéticos para o canal "Cineasta Kids" do YouTube, com foco absoluto em SEO e ALTÍSSIMO CTR (Taxa de Cliques) baseados nas diretrizes da Fórmula Viral:
+    - titles: 3 opções de títulos com altíssima taxa de clique (CTR) em CAIXA ALTA + EMOJIS + GANCHOS DE CURIOSIDADE. Siga a estrutura: [NOME DO PERSONAGEM EM CAIXA ALTA] + [AÇÃO OU CONFUSÃO ENGRAÇADA] 🦊✨ | Historinha Infantil | Cineasta Kids. Exemplo: "A RAPOSA QUE NÃO GOSTAVA DE ESTUDAR! 🦊📚 | Historinha Infantil | Cineasta Kids".
+    - description: Uma descrição persuasiva contendo:
+        1. [SINOPSE CURIOSA]: Sinopse eletrizante com alça de curiosidade aberta (open loop) nos 2 primeiros parágrafos.
+        2. [TIMESTAMPS]: Capítulos com timestamps fictícios organizados (00:00 O Começo, 00:25 A Trapalhada, 01:10 A Grande Virada, 01:45 Lição e Inscreva-se).
+        3. [CALL TO ACTION]: Chamada para curtir, compartilhar e se inscrever no canal "Cineasta Kids".
+        4. [HASHTAGS]: Mínimo 10 hashtags virais (#CineastaKids #HistorinhasInfantis #DesenhoAnimado #VideosInfantis #HistoriasParaDormir).
+    - tags: 12 a 15 palavras-chave de alta busca (cineasta kids, historinhas infantis, desenho animado infantil, historias para dormir, desenhos educativos, historias com moral).
+    - thumbnailPrompt: Prompt em inglês ultra detalhado para o gerador de imagem 3D Pixar de ALTÍSSIMO CTR: "3D Pixar animation style render of a cute main character with an exaggerated emotional expression (shocked, mischievous, or grumpy), placed on the right side occupying 65% to 70% of the frame (rule of thirds). Cozy vibrant background with soft bokeh blur and magical warm cinematic lighting. High contrast, vivid saturated colors (#FFC107 yellow, #FF2D55 pink/red, #00E5FF cyan accents). STRICT CONSTRAINT: Zero text, no letters, no words, no logos, no watermark, no captions --ar 16:9".
+    - thumbnailIdea: Instrução do layout da capa: Personagem expressivo no lado DIREITO (65-70% do espaço), texto gigante em CAIXA ALTA no lado ESQUERDO em amarelo/rosa com contorno preto sem sobrepor os olhos do personagem.
+    - thumbnailText: Texto curto de 2 a 4 palavras em CAIXA ALTA de alto impacto emocional (ex: "NÃO QUERO ESTUDAR!", "O QUEIJO SUMIU!", "QUE CONFUSÃO!", "A GRANDE VIRADA!").
 
     IDIOMA OBRIGATÓRIO DA HISTÓRIA E METADADOS: ${languageName} (exceto o thumbnailPrompt que deve ser em inglês).
-    VisualDescription: Em Inglês (prompt para ilustração do capítulo, ultra detalhado, estilo livro de ilustração infantil 3D Pixar, colorido e vibrante).
+    VisualDescription: Em Inglês (prompt para ilustração do capítulo, ultra detalhado, estilo livro de ilustração infantil 3D Pixar, colorido, vibrante, expressivo e dinâmico. ZERO texto na imagem).
   `;
 
   try {
     const response = await ai.models.generateContent({
-      model: 'gemini-3.5-flash',
+      model: 'gemini-3.6-flash',
       contents: prompt,
       config: {
         responseMimeType: 'application/json',
@@ -327,16 +403,24 @@ export const generateStory = async (
       }
     });
 
-    // Access generated text output via the property .text.
     const json = cleanAndParseJSON(response.text);
     
     if (!json.title || !json.chapters || !Array.isArray(json.chapters)) {
         throw new Error("A IA gerou uma história incompleta. Tente outro tema.");
     }
 
+    // Sanitização profunda de todos os capítulos gerados
+    const sanitizedChapters: StoryChapter[] = json.chapters.map((ch: any) => ({
+      title: sanitizeScriptText(ch.title) || ch.title,
+      text: sanitizeScriptText(ch.text) || ch.text,
+      visualDescription: ch.visualDescription,
+      audioUrl: ch.audioUrl,
+      imageUrl: ch.imageUrl
+    }));
+
     return { 
-      title: json.title, 
-      chapters: json.chapters,
+      title: sanitizeScriptText(json.title) || json.title, 
+      chapters: sanitizedChapters,
       youtubePromo: json.youtubePromo 
     };
 
@@ -351,32 +435,46 @@ export const generatePedagogicalStory = async (situation: string, goal: string, 
   const languageName = getLanguageName(language);
 
   const prompt = `
-    Crie uma fábula educativa escolar com 4 capítulos, aplicando o ROTEIRO PSICOLÓGICO DE ALTA RETENÇÃO DO YOUTUBE KIDS (Gancho inicial forte, cliffhangers, clímax cômico e Call-to-action interativa de engajamento no final).
-    Situação: "${situation}".
-    Objetivo Pedagógico (BNCC ou similar): "${goal}".
-    Professor: ${teacher.name}. Alunos: ${names}.
-    
-    ESTRUTURA DE RETENÇÃO DO ROTEIRO:
-    - Capítulo 1 (GANCHO): Comece o texto imediatamente com uma pergunta super intrigante ou uma cena chocante e curiosa sobre o desafio escolar.
-    - Capítulo 2 (MISTÉRIO CRESCENTE): Desenvolva o conflito com ritmo veloz, terminando com um mistério que deixa o ouvinte sedento pela continuação.
-    - Capítulo 3 (CLÍMAX DIVERTIDO): A resolução ou experimento lúdico com as melhores piadas ou lições expressivas do professor e alunos.
-    - Capítulo 4 (CTA FINAL): A consagração da lição pedagógica terminando com uma pergunta reflexiva para estimular comentários e engajamento.
+    DIRETIVA MESTRE DE PRODUÇÃO EDUCATIVA ("CINEASTA KIDS"):
+    Crie uma fábula educativa escolar curta de 4 capítulos com rigor técnico absoluto, zero contaminação de bastidores e controle rígido sobre elementos textuais.
 
-    PROMOÇÃO DO YOUTUBE (youtubePromo) - EXCLUSIVO DO ADMINISTRADOR:
-    Gere metadados de divulgação profissionais focados em SEO e altíssimo clique (CTR):
-    - titles: 3 opções de títulos altamente instigantes (ex: usando termos chamativos em letras maiúsculas, contradições lúdicas, ou suspense).
-    - description: Uma descrição do vídeo persuasiva contendo uma sinopse cativante, timestamps fictícios e hashtags.
-    - tags: 8 a 12 palavras-chave super relevantes para o algoritmo infantil e familiar do YouTube.
-    - thumbnailPrompt: Um prompt em inglês ultra detalhado para IA geradora de imagens criar uma capa espetacular (estilo 3D Pixar, expressões faciais super marcantes, cores vibrantes).
-    - thumbnailIdea: Instruções de texto e layout de impacto para a capa (Canva).
+    1. REGRA ABSOLUTA DE PROIBIÇÃO DE TEXTO E ROTEIRO NA TELA:
+    - Nenhuma frase do roteiro pode conter marcadores técnicos como [SFX: ...], [TADA!], [Câmera aproxima], [Música...].
+    - O texto narrado (text) deve ser 100% locução direta, calorosa e fluida.
 
-    IDIOMA OBRIGATÓRIO DA HISTÓRIA E METADADOS: ${languageName} (exceto o thumbnailPrompt que deve ser em inglês).
-    VisualDescription: Em Inglês (prompt para ilustração do capítulo, ultra detalhado, estilo livro de ilustração infantil 3D Pixar, colorido e vibrante).
+    2. ARQUITETURA DE RETENÇÃO E ENGAJAMENTO (PRIMEIROS 3 SEGUNDOS):
+    - Capítulo 1 (GANCHO SENSORIAL & QUEBRA DE PADRÃO - 0s a 3s):
+      * Inicie IMEDIATAMENTE com uma pergunta provocativa, mistério na sala de aula ou desafio inusitado lançado pelo Professor ${teacher.name} (Ex: "Não toquem nesse tubo de ensaio!", "E se a gravidade decidisse tirar férias hoje?").
+      * Abra uma "Alça de Curiosidade" (Open Loop) que só o aprendizado do objetivo pedagógico decifrará.
+
+    - Capítulo 2 (MISTÉRIO EM ESCALADA & ANCORAGEM VAK):
+      * O conflito se intensifica com ritmo rápido e frases curtas.
+      * Insira um momento interativo na metade do vídeo (Ex: "Aponte o dedo na lousa agora!").
+      * Reações expressivas dos alunos (${names}).
+      * Termine com um gancho de suspense (Cliffhanger).
+
+    - Capítulo 3 (O CLÍMAX REVELADOR / RECOMPENSA COGNITIVA):
+      * O momento do experimento prático ou da grande descoberta da lição pedagógica ("${goal}").
+      * O aprendizado lúdico é o "superpoder" que resolve tudo com humor e gargalhadas.
+
+    - Capítulo 4 (RESOLUÇÃO SATISFATÓRIA & CTA COGNITIVA DE ENGAJAMENTO):
+      * Fechamento satisfatório e caloroso.
+      * A ÚLTIMA LINHA deve ser uma pergunta polarizada nos últimos 2 segundos convidando a responder nos comentários.
+
+    Situação inicial desafiadora: "${situation}".
+    Objetivo Pedagógico: "${goal}".
+    Professor: ${teacher.name}. Alunos da classe: ${names}.
+
+    PROMOÇÃO DO YOUTUBE (youtubePromo) - EXCLUSIVO DO ADMINISTRADOR (ALTO CTR):
+    Gere metadados com títulos chamativos, sinopse com open loop, timestamps, hashtags e prompt de thumbnail 3D Pixar de alto contraste (STRICT CONSTRAINT: Zero text on image).
+
+    IDIOMA OBRIGATÓRIO DA HISTÓRIA E METADADOS: ${languageName} (exceto thumbnailPrompt em inglês).
+    VisualDescription: Em Inglês (prompt 3D Pixar, ultra detalhado, expressivo, sem textos).
   `;
 
   try {
     const response = await ai.models.generateContent({
-      model: 'gemini-3.5-flash',
+      model: 'gemini-3.6-flash',
       contents: prompt,
       config: {
         responseMimeType: 'application/json',
@@ -384,11 +482,20 @@ export const generatePedagogicalStory = async (situation: string, goal: string, 
       }
     });
 
-    // Access generated text output via the property .text.
     const json = cleanAndParseJSON(response.text);
+
+    // Sanitização profunda de todos os capítulos
+    const sanitizedChapters: StoryChapter[] = (json.chapters || []).map((ch: any) => ({
+      title: sanitizeScriptText(ch.title) || ch.title,
+      text: sanitizeScriptText(ch.text) || ch.text,
+      visualDescription: ch.visualDescription,
+      audioUrl: ch.audioUrl,
+      imageUrl: ch.imageUrl
+    }));
+
     return { 
-        title: json.title, 
-        chapters: json.chapters, 
+        title: sanitizeScriptText(json.title) || json.title, 
+        chapters: sanitizedChapters, 
         educationalGoal: json.educationalGoal || goal,
         youtubePromo: json.youtubePromo
     };
@@ -400,11 +507,14 @@ export const generatePedagogicalStory = async (situation: string, goal: string, 
 };
 
 export const generateSpeech = async (text: string, voiceName: string = 'Kore'): Promise<string> => {
+  // Higieniza o texto antes de enviar para o sintetizador de voz (TTS)
+  // Impedindo que o locutor fale tags como [SFX:...], direções de câmera ou marcadores
+  const cleanSpeechText = sanitizeScriptText(text) || text;
+
   try {
     const response = await ai.models.generateContent({
       model: 'gemini-3.1-flash-tts-preview',
-      // Wrapped content parameters in an array of objects to comply with SDK requirements.
-      contents: [{ parts: [{ text }] }],
+      contents: [{ parts: [{ text: cleanSpeechText }] }],
       config: {
         responseModalities: [Modality.AUDIO],
         speechConfig: {
@@ -415,7 +525,6 @@ export const generateSpeech = async (text: string, voiceName: string = 'Kore'): 
       }
     });
 
-    // Fixed: Extract encoded audio data correctly from the first part of the model turn.
     const audioData = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
     if (audioData) return audioData;
     throw new Error("Áudio não gerado.");
@@ -429,16 +538,21 @@ export const generateSpeech = async (text: string, voiceName: string = 'Kore'): 
 export const generateYoutubePromo = async (title: string, chaptersText: string, language: string = 'pt-BR'): Promise<any> => {
   const languageName = getLanguageName(language);
   const prompt = `
-    Gere metadados de divulgação profissionais focados em SEO e altíssimo clique (CTR) no YouTube Kids para a seguinte história infantil:
+    Gere metadados de divulgação profissionais e magnéticos para o canal "Cineasta Kids" do YouTube, focados em SEO e ALTÍSSIMO clique (CTR), para a seguinte história infantil:
     Título: "${title}"
     Conteúdo Completo: "${chaptersText}"
 
     Gere o objeto JSON com os seguintes campos exatos:
-    - titles: 3 opções de títulos altamente instigantes (ex: usando termos chamativos em letras maiúsculas, contradições lúdicas, ou suspense engraçado). Exemplo: "CELULAR: VILÃO OU MOCINHO?".
-    - description: Uma descrição do vídeo persuasiva contendo uma sinopse cativante, timestamps fictícios estruturando os capítulos e hashtags estratégicas.
-    - tags: 8 a 12 palavras-chave super relevantes para o algoritmo infantil do YouTube.
-    - thumbnailPrompt: Um prompt em inglês ultra detalhado para IA geradora de imagens criar uma capa espetacular (estilo 3D Pixar, expressões faciais super marcantes, cores vibrantes).
-    - thumbnailIdea: Instruções em português de texto grande e layout de impacto para a capa no Canva.
+    - titles: 3 opções de títulos com altíssima taxa de clique (CTR) em CAIXA ALTA + EMOJIS + GANCHOS DE CURIOSIDADE. Siga a estrutura: [NOME DO PERSONAGEM EM CAIXA ALTA] + [AÇÃO OU CONFUSÃO ENGRAÇADA] 🦊✨ | Historinha Infantil | Cineasta Kids. Exemplo: "A RAPOSA QUE NÃO GOSTAVA DE ESTUDAR! 🦊📚 | Historinha Infantil | Cineasta Kids".
+    - description: Uma descrição persuasiva contendo:
+        1. [SINOPSE CURIOSA]: Sinopse eletrizante com alça de curiosidade aberta (open loop) nos 2 primeiros parágrafos.
+        2. [TIMESTAMPS]: Capítulos com timestamps fictícios organizados (00:00 O Começo, 00:25 A Trapalhada, 01:10 A Grande Virada, 01:45 Lição e Inscreva-se).
+        3. [CALL TO ACTION]: Chamada para curtir, compartilhar e se inscrever no canal "Cineasta Kids".
+        4. [HASHTAGS]: Mínimo 10 hashtags virais (#CineastaKids #HistorinhasInfantis #DesenhoAnimado #VideosInfantis #HistoriasParaDormir).
+    - tags: 12 a 15 palavras-chave de alta busca (cineasta kids, historinhas infantis, desenho animado infantil, historias para dormir, desenhos educativos, historias com moral).
+    - thumbnailPrompt: Prompt em inglês ultra detalhado para o gerador de imagem 3D Pixar de ALTÍSSIMO CTR: "3D Pixar animation style render of a cute main character with an exaggerated emotional expression (shocked, mischievous, or grumpy), placed on the right side occupying 65% to 70% of the frame (rule of thirds). Cozy vibrant background with soft bokeh blur and magical warm cinematic lighting. High contrast, vivid saturated colors (#FFC107 yellow, #FF2D55 pink/red, #00E5FF cyan accents). STRICT CONSTRAINT: Zero text, no letters, no words, no logos, no watermark, no captions --ar 16:9".
+    - thumbnailIdea: Instrução do layout da capa: Personagem expressivo no lado DIREITO (65-70% do espaço), texto gigante em CAIXA ALTA no lado ESQUERDO em amarelo/rosa com contorno preto sem sobrepor os olhos do personagem.
+    - thumbnailText: Texto curto de 2 a 4 palavras em CAIXA ALTA de alto impacto emocional (ex: "NÃO QUERO ESTUDAR!", "O QUEIJO SUMIU!", "QUE CONFUSÃO!", "A GRANDE VIRADA!").
 
     IDIOMA OBRIGATÓRIO DOS METADADOS: ${languageName} (exceto o thumbnailPrompt que deve ser em inglês).
   `;
@@ -456,14 +570,15 @@ export const generateYoutubePromo = async (title: string, chaptersText: string, 
         items: { type: Type.STRING }
       },
       thumbnailPrompt: { type: Type.STRING },
-      thumbnailIdea: { type: Type.STRING }
+      thumbnailIdea: { type: Type.STRING },
+      thumbnailText: { type: Type.STRING }
     },
-    required: ["titles", "description", "tags", "thumbnailPrompt", "thumbnailIdea"]
+    required: ["titles", "description", "tags", "thumbnailPrompt", "thumbnailIdea", "thumbnailText"]
   };
 
   try {
     const response = await ai.models.generateContent({
-      model: 'gemini-3.5-flash',
+      model: 'gemini-3.6-flash',
       contents: prompt,
       config: {
         responseMimeType: 'application/json',
@@ -477,3 +592,101 @@ export const generateYoutubePromo = async (title: string, chaptersText: string, 
     throw error;
   }
 };
+
+export const generateAnimateDiffScript = async (
+  storyTitle: string,
+  chaptersText: string,
+  charactersDesc: string,
+  totalFrames: number = 32,
+  fps: number = 8
+): Promise<{
+  promptPrefix: string;
+  promptSuffix: string;
+  keyframes: { frame: number; prompt: string }[];
+  suggestedLora: string;
+  renderEstimate: string;
+}> => {
+  const prompt = `
+    You are an expert in Stable Diffusion AI animation and AnimateDiff (specifically using Prompt Travel keyframes).
+    Your goal is to design an animation script optimized for MAXIMUM RETENTION and ENGAGEMENT on YouTube Kids ("Cineasta Kids" channel style).
+    According to deep statistical analysis, video retention suffers when intros are slow or passive. Thus, you MUST design a script that hooks the viewer instantly and keeps high visual dynamism.
+    
+    Story Title: "${storyTitle}"
+    Story Plot & Chapters:
+    ${chaptersText}
+    
+    Character Profiles:
+    ${charactersDesc}
+    
+    TECHNICAL PARAMETERS:
+    - Total Frames: ${totalFrames} frames
+    - FPS: ${fps} frames per second (total video duration is ${totalFrames / fps} seconds)
+    
+    CRITICAL ENGAGEMENT & RETENTION GUIDELINES:
+    1. IMMEDIATE HOOK (Frames 0 to 8 - first 5-10 seconds):
+       - PROHIBIDO starting with static, passive, or slow-panning scenes.
+       - Frame 0 MUST depict an immediate action hook or visual surprise/conflict! Start right in the middle of a funny, shocking, or magical event. 
+       - Characters must have extremely exaggerated facial expressions of shock, wide-open eyes, panic, joy, or curiosity. Include dynamic action details (e.g., "Bebê Espoleta jumping high in his crib, toys flying, moon glowing intensely in the window").
+    2. DYNAMIC CAMERA MOTIONS:
+       - Every keyframe description should suggest subtle character motion and camera behavior.
+       - Suggest a camera motion LoRA in "suggestedLora". Use "v2_lora_ZoomIn", "v2_lora_ZoomOut", "v2_lora_PanLeft", "v2_lora_PanRight", "v2_lora_TiltUp", or "v2_lora_TiltDown" to create immediate visual depth.
+    3. SOUND EFFECTS & AUDITORY SYNC (SFX):
+       - For each keyframe prompt, include a recommended sound effect in brackets at the very beginning (e.g., "[SFX: baby giggle]", "[SFX: cartoon slip]", "[SFX: yawning]", "[SFX: high pitched whistle]"). This guides the editor to place synchronized audio during production.
+    4. NO STATIC BLOCKS / HIGH VISUAL VARIATION:
+       - Ensure each keyframe prompt has rich motion (e.g., waving, gasping, giggling, spinning) so the video has a fast-paced, high-animation feel instead of looking like static pictures.
+    
+    YOUR TASK IS TO OUTPUT A JSON OBJECT with:
+    1. "promptPrefix": A high-quality English prompt prefix describing the visual CGI 3D Pixar/Disney style, the characters, colors, and textures. (E.g. "((best quality)), ((masterpiece)), ((3D Pixar style)), vibrant colors, highly detailed characters")
+    2. "promptSuffix": A high-quality English prompt suffix describing the lighting, environment, negative keywords, and quality tags. (E.g. "cinematic light, soft shadows, 4k, living room background")
+    3. "keyframes": An array of keyframes where motions are interpolated. You must distribute keyframes evenly across the ${totalFrames} frames (e.g. 0, 8, 16, 24, etc.).
+       For each keyframe, provide the frame number and a clear, highly visual English description of facial expressions, character poses, and minor actions, prefixed with the suggested [SFX] tag. Keep the transition from frame to frame fluid and logical.
+       Example:
+       0: "[SFX: cartoon surprise sound] wide eyes of shock, baby jumping inside crib, flying toys"
+       8: "[SFX: baby giggling] gasps in surprise, eyes wide open, pointing finger at flying bear"
+       16: "[SFX: high pitch slide whistle] floating slowly, spinning around happily, light rays"
+       24: "[SFX: heavy yawning] sleepy eyes, yawning widely, cozy blankets wrapping around gently"
+    4. "suggestedLora": A recommended camera motion LoRA (choose from: "v2_lora_PanLeft", "v2_lora_PanRight", "v2_lora_ZoomIn", "v2_lora_ZoomOut", "v2_lora_TiltUp", "v2_lora_TiltDown") with a recommended weight of 0.75.
+    5. "renderEstimate": A human-readable estimate of rendering times on rented cloud GPUs (e.g., RunPod, Vast.ai, Colab) using a T4 (slowest), RTX 3060, or RTX 4090 (fastest). Provide practical, encouraging tips. Include a specific note about how syncing the suggested [SFX] sound effects will skyrocket video retention.
+    
+    Strictly output JSON in the specified format. Use English for prompt fields so Stable Diffusion models understand them perfectly.
+  `;
+
+  const animateDiffSchema = {
+    type: Type.OBJECT,
+    properties: {
+      promptPrefix: { type: Type.STRING },
+      promptSuffix: { type: Type.STRING },
+      keyframes: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            frame: { type: Type.INTEGER },
+            prompt: { type: Type.STRING }
+          },
+          required: ["frame", "prompt"]
+        }
+      },
+      suggestedLora: { type: Type.STRING },
+      renderEstimate: { type: Type.STRING }
+    },
+    required: ["promptPrefix", "promptSuffix", "keyframes", "suggestedLora", "renderEstimate"]
+  };
+
+  try {
+    const response = await ai.models.generateContent({
+      model: 'gemini-3.6-flash',
+      contents: prompt,
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: animateDiffSchema,
+      }
+    });
+
+    return cleanAndParseJSON(response.text);
+  } catch (error) {
+    handleGenAIError(error);
+    throw error;
+  }
+};
+
