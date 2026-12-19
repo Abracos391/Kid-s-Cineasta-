@@ -972,6 +972,42 @@ const StoryReader: React.FC = () => {
                         ) : (
                             <div className="flex items-center justify-center h-full text-gray-500 flex-col"><span className="text-4xl animate-bounce">🎨</span><span>Ilustrando...</span></div>
                         )}
+
+                        {/* Camadas Vivas (Atores com Fundo Transparente PNG e Entrada Lateral Dinâmica) */}
+                        {currentChapter.livingScene?.layers && currentChapter.livingScene.layers.length > 0 && (
+                            <div className="absolute inset-0 pointer-events-none overflow-hidden">
+                                {currentChapter.livingScene.layers.map((layer, lIdx) => {
+                                    if (!layer.imageUrl) return null;
+                                    const isLeftSide = (layer.position?.x ?? (lIdx % 2 === 0 ? 18 : 78)) < 50;
+                                    const posY = layer.altitude === 'sky' ? 15 : (layer.position?.y ?? 60);
+                                    const animClass = isLeftSide ? 'actor-slide-in-left' : 'actor-slide-in-right';
+                                    const walkClass = layer.altitude === 'sky' ? 'actor-floating-sky' : 'actor-bobbing-walk';
+
+                                    return (
+                                        <div
+                                            key={layer.id || lIdx}
+                                            className={`absolute ${animClass}`}
+                                            style={{
+                                                left: `${layer.position?.x ?? (isLeftSide ? 18 : 78)}%`,
+                                                top: `${posY}%`,
+                                                transform: 'translate(-50%, -50%)',
+                                                animationDelay: `${lIdx * 0.4}s`,
+                                                filter: 'drop-shadow(0px 8px 12px rgba(0, 0, 0, 0.45))',
+                                            }}
+                                        >
+                                            <img
+                                                src={layer.imageUrl}
+                                                alt={layer.id}
+                                                className={`w-28 md:w-44 h-auto object-contain ${walkClass}`}
+                                                style={{
+                                                    transform: (!isLeftSide ? 'scaleX(-1)' : undefined),
+                                                }}
+                                            />
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        )}
                     </div>
 
                     <div className="flex-grow">

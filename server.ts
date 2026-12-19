@@ -2,6 +2,30 @@ import express from "express";
 import path from "path";
 import fs from "fs";
 import { createServer as createViteServer } from "vite";
+import { GoogleGenAI } from "@google/genai";
+
+const ALLOWED_GEMINI_MODELS = new Set([
+  "gemini-3.6-flash",
+  "gemini-3.1-flash-lite-image",
+  "gemini-3.1-flash-tts-preview",
+  "gemini-helium",
+  "gemini-3.8-flash-lite-tts",
+]);
+
+function getServerGenAI() {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    return null;
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        "User-Agent": "aistudio-build",
+      },
+    },
+  });
+}
 
 async function startServer() {
   const app = express();
@@ -27,6 +51,73 @@ async function startServer() {
       return;
     }
     next();
+  });
+
+  // Check if server-side Gemini API key is configured (never returns the key value)
+  app.get("/api/gemini/status", (_req, res) => {
+    res.json({ configured: Boolean(process.env.GEMINI_API_KEY) });
+  });
+
+  // Server-side Gemini content generation endpoint
+  app.post("/api/gemini/generate", async (req, res) => {
+    try {
+      const ai = getServerGenAI();
+      if (!ai) {
+        res.status(500).json({
+          error: "GEMINI_API_KEY não configurada no servidor. Verifique Settings > Secrets.",
+          code: "MISSING_API_KEY",
+        });
+        return;
+      }
+
+      const { model, contents, config } = req.body || {};
+      if (typeof model !== "string" || !ALLOWED_GEMINI_MODELS.has(model)) {
+        res.status(400).json({ error: `Modelo inválido ou não permitido: ${String(model)}` });
+        return;
+      }
+      if (contents === undefined || contents === null) {
+        res.status(400).json({ error: "Parâmetro 'contents' obrigatório." });
+        return;
+      }
+
+      // Allowlist safe generation config properties
+      const safeConfig: Record<string, any> = {};
+      if (config && typeof config === "object") {
+        const allowedKeys = [
+          "responseMimeType",
+          "responseSchema",
+          "responseModalities",
+          "imageConfig",
+          "speechConfig",
+          "systemInstruction",
+          "temperature",
+        ];
+        for (const key of allowedKeys) {
+          if (config[key] !== undefined) {
+            safeConfig[key] = config[key];
+          }
+        }
+      }
+
+      const response = await ai.models.generateContent({
+        model,
+        contents,
+        ...(Object.keys(safeConfig).length > 0 ? { config: safeConfig } : {}),
+      });
+
+      res.json({
+        text: response.text,
+        candidates: response.candidates,
+      });
+    } catch (error: any) {
+      console.error("[Gemini Server Proxy] Error:", error?.message || error);
+      const rawStatus = Number(error?.status || error?.statusCode);
+      const status = rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
+      res.status(status).json({
+        error: error?.message || "Erro na comunicação com a API do Gemini.",
+        status,
+      });
+    }
   });
 
   // API Route to upload/save base64 audio/video media files with public URLs

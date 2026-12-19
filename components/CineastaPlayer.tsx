@@ -1,8 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Story, StoryChapter, Avatar } from '../types';
+import { Story, StoryChapter, Avatar, LivingSceneLayer, LivingSceneConfig } from '../types';
 import Button from './ui/Button';
 import Card from './ui/Card';
-import { generateSpeech } from '../services/geminiService';
+import {
+  generateSpeech,
+  generateLivingScenePackage,
+  generateLayerBackgroundImage,
+  generateLayerStickerImage,
+} from '../services/geminiService';
 import { dbService } from '../services/dbService';
 import { useAuth } from '../context/AuthContext';
 import {
@@ -14,6 +19,8 @@ import {
   decodeBase64PCMToAudioBuffer,
   renderMotionSceneFrame,
   getPreferredVideoMimeType,
+  processStickerChromaKey,
+  convertAssetToTransparentPng,
 } from '../services/cineastaMotionEngine';
 
 interface CineastaPlayerProps {
@@ -68,9 +75,14 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
   // Cached Preloaded Images
   const preloadedChapterImages = useRef<Map<number, HTMLImageElement>>(new Map());
   const preloadedAvatarImages = useRef<HTMLImageElement[]>([]);
+  const preloadedLivingLayers = useRef<Map<number, { layer: LivingSceneLayer; img: HTMLImageElement | HTMLCanvasElement }[]>>(new Map());
 
   const chapters = story.chapters || [];
   const currentChapter = chapters[currentChapterIndex];
+
+  // Living Scene Generation States
+  const [livingScenesLoading, setLivingScenesLoading] = useState(false);
+  const [livingLoadingText, setLivingLoadingText] = useState('');
 
   // Initialize Background Ambient Music
   useEffect(() => {
@@ -105,7 +117,7 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
     particleSystemRef.current.setPreset(motionPreset);
   }, [motionPreset]);
 
-  // Preload Scene and Avatar Images
+  // Preload Scene, Avatar and Living Layer Images
   useEffect(() => {
     const preloadAll = async () => {
       // Preload Chapter Images
@@ -114,6 +126,19 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
         if (chap.generatedImage && !preloadedChapterImages.current.has(i)) {
           const img = await preloadImageSafe(chap.generatedImage);
           preloadedChapterImages.current.set(i, img);
+        }
+
+        // Preload Living Scene Layers with Auto Chroma Key
+        if (chap.livingScene?.layers && chap.livingScene.layers.length > 0) {
+          const loadedLayers: { layer: LivingSceneLayer; img: HTMLImageElement | HTMLCanvasElement }[] = [];
+          for (const l of chap.livingScene.layers) {
+            if (l.imageUrl) {
+              const lImg = await preloadImageSafe(l.imageUrl);
+              const cleanCanvas = processStickerChromaKey(lImg);
+              loadedLayers.push({ layer: l, img: cleanCanvas });
+            }
+          }
+          preloadedLivingLayers.current.set(i, loadedLayers);
         }
       }
       // Preload Avatar Images
@@ -215,6 +240,85 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
     }
 
     setVoicesLoading(false);
+    return true;
+  };
+
+  // Generate Layered Living Scenes with Semantic Coherence (Atores em Movimento Real)
+  const ensureLivingScenesGenerated = async (): Promise<boolean> => {
+    setLivingScenesLoading(true);
+    setLivingLoadingText('Criando Atores Vivos com Ciclo de Caminhada e Cenário...');
+    const updatedChapters = [...story.chapters];
+    let hasUpdates = false;
+
+    const charsDesc = (story.characters || []).map((c) => `${c.name} (${c.description || ''})`).join(', ');
+
+    for (let i = 0; i < updatedChapters.length; i++) {
+      const chap = updatedChapters[i];
+      if (!chap.livingScene || !chap.livingScene.layers || chap.livingScene.layers.length === 0) {
+        setLivingLoadingText(`Identificando Personagens e Atores da Cena ${i + 1} de ${updatedChapters.length}...`);
+        try {
+          const pkg = await generateLivingScenePackage(chap.text, story.theme, charsDesc);
+
+          // 1. Generate Background Art
+          setLivingLoadingText(`Pintando Cenário de Fundo da Cena ${i + 1}...`);
+          const bgUrl = await generateLayerBackgroundImage(pkg.background_prompt, aspectRatio);
+
+          // 2. Generate Moving Actors with Walk Cycle & Transparent PNG Assets
+          const layersWithImages: LivingSceneLayer[] = [];
+          for (let j = 0; j < pkg.layers.length; j++) {
+            const l = pkg.layers[j];
+            setLivingLoadingText(`Animando Ator ${j + 1}/${pkg.layers.length}: ${l.id} em caminhada de perfil...`);
+            const rawStickerUrl = await generateLayerStickerImage(l.asset_prompt);
+            setLivingLoadingText(`Extraindo fundo transparente (PNG) do Ator ${j + 1}...`);
+            const transparentPngUrl = await convertAssetToTransparentPng(rawStickerUrl);
+            layersWithImages.push({
+              id: l.id,
+              assetPrompt: l.asset_prompt,
+              justificativaCoerencia: l.justificativa_coerencia,
+              movementType: l.movement_type,
+              direction: l.direction,
+              altitude: l.altitude,
+              animation: l.animation,
+              enterAtSeconds: l.enter_at_seconds,
+              durationSeconds: l.duration_seconds,
+              position: l.position,
+              imageUrl: transparentPngUrl,
+            });
+          }
+
+          const livingSceneConfig: LivingSceneConfig = {
+            storyAnalysis: pkg.story_analysis,
+            backgroundPrompt: pkg.background_prompt,
+            backgroundImageUrl: bgUrl,
+            layers: layersWithImages,
+            titleAnimation: (pkg.title_animation as any) || 'cineasta_kids_gold_pop',
+          };
+
+          updatedChapters[i] = {
+            ...chap,
+            generatedImage: bgUrl || chap.generatedImage,
+            livingScene: livingSceneConfig,
+          };
+          hasUpdates = true;
+        } catch (err) {
+          console.warn(`Erro ao gerar Cena Viva para cena ${i + 1}:`, err);
+        }
+      }
+    }
+
+    if (hasUpdates) {
+      const updatedStory = { ...story, chapters: updatedChapters };
+      if (onUpdateStory) onUpdateStory(updatedStory);
+      if (user) {
+        try {
+          await dbService.updateStory(user.id, updatedStory);
+        } catch (e) {
+          console.error('Erro ao salvar cenas vivas no banco:', e);
+        }
+      }
+    }
+
+    setLivingScenesLoading(false);
     return true;
   };
 
@@ -351,6 +455,11 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
         preloadedChapterImages.current.get(currentChapterIndex) ||
         preloadedChapterImages.current.values().next().value;
 
+      const currentLivingLayers = preloadedLivingLayers.current.get(currentChapterIndex) || [];
+      const titleAnim =
+        currentChapter?.livingScene?.titleAnimation ||
+        (motionMode === 'premium' ? 'cineasta_kids_gold_pop' : 'none');
+
       if (imgToDraw && ctx) {
         renderMotionSceneFrame({
           ctx,
@@ -364,6 +473,8 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
           chapterTitle: currentChapter ? currentChapter.title : 'Capítulo',
           chapterText: currentChapter ? currentChapter.text : '',
           avatarImages: preloadedAvatarImages.current,
+          livingLayers: currentLivingLayers,
+          titleAnimation: titleAnim,
           particleSystem: particleSystemRef.current,
           aspectRatio,
           subtitleStyle,
@@ -511,6 +622,11 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
         sceneDuration = Math.max(5000, chap.text.split(' ').length * 300);
       }
 
+      const chapLivingLayers = preloadedLivingLayers.current.get(i) || [];
+      const chapTitleAnim =
+        chap.livingScene?.titleAnimation ||
+        (motionMode === 'premium' ? 'cineasta_kids_gold_pop' : 'none');
+
       // Render frames for this scene duration
       await new Promise<void>((resolve) => {
         const startTime = Date.now();
@@ -532,6 +648,8 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
             chapterTitle: chap.title,
             chapterText: chap.text,
             avatarImages: preloadedAvatarImages.current,
+            livingLayers: chapLivingLayers,
+            titleAnimation: chapTitleAnim,
             particleSystem: exportParticles,
             aspectRatio,
             subtitleStyle,
@@ -699,10 +817,10 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
                     ⭐ Modo Premium (História Viva)
                   </span>
                   <span className="font-sans text-xs font-bold block mt-1">
-                    Parallax 3D + Partículas + Respiração
+                    Atores em Caminhada Real + Parallax 3D + Partículas
                   </span>
                   <span className="text-[10px] text-gray-200 block mt-0.5">
-                    Animação viva completa com avatares falantes e zero custo de servidor!
+                    Animais e personagens atravessam a cena caminhando em sincronia com a narração!
                   </span>
                 </button>
               </div>
@@ -820,7 +938,7 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 w-full max-w-2xl px-4 mt-1">
               <button
                 onClick={startPlaybackMode}
-                disabled={voicesLoading}
+                disabled={voicesLoading || livingScenesLoading}
                 className="bg-cartoon-blue hover:bg-blue-400 text-black border-4 border-black font-heading rounded-2xl p-5 shadow-doodle hover:translate-x-0.5 hover:translate-y-0.5 active:translate-y-1 transition-all text-center flex flex-col items-center gap-2 cursor-pointer"
               >
                 <span className="text-4xl">🍿</span>
@@ -832,7 +950,7 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
 
               <button
                 onClick={exportMotionVideo}
-                disabled={voicesLoading}
+                disabled={voicesLoading || livingScenesLoading}
                 className="bg-cartoon-yellow hover:bg-yellow-400 text-black border-4 border-black font-heading rounded-2xl p-5 shadow-doodle hover:translate-x-0.5 hover:translate-y-0.5 active:translate-y-1 transition-all text-center flex flex-col items-center gap-2 cursor-pointer"
               >
                 <span className="text-4xl">📥</span>
@@ -843,7 +961,38 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
               </button>
             </div>
 
-            {voicesLoading && (
+            {/* BOTÃO CENA VIVA EM CAMADAS (ANTI-ANACRONISMO) */}
+            <div className="w-full max-w-2xl px-4 mt-1">
+              <button
+                onClick={ensureLivingScenesGenerated}
+                disabled={voicesLoading || livingScenesLoading}
+                className="w-full bg-gradient-to-r from-amber-400 via-pink-400 to-purple-500 hover:opacity-95 text-black border-4 border-black font-heading rounded-2xl p-3.5 shadow-doodle hover:translate-x-0.5 hover:translate-y-0.5 transition-all text-center flex items-center justify-center gap-3 cursor-pointer"
+              >
+                <span className="text-3xl animate-bounce">✨</span>
+                <div className="text-left">
+                  <span className="font-comic font-black text-sm uppercase block tracking-wider text-black">
+                    Gerar Camadas Vivas (Zero Anacronismo + Pop Bounce + Título 3D)
+                  </span>
+                  <span className="text-[11px] font-sans font-bold text-gray-900 block">
+                    {chapters.filter((c) => c.livingScene?.layers && c.livingScene.layers.length > 0).length} de {chapters.length} cenas configuradas com camadas semânticas
+                  </span>
+                </div>
+              </button>
+            </div>
+
+            {livingScenesLoading && (
+              <div className="absolute inset-0 bg-black/95 flex flex-col items-center justify-center font-heading text-xl gap-4 rounded-3xl z-50 animate-fade-in">
+                <div className="text-7xl animate-spin mb-2">🎨</div>
+                <div className="text-cartoon-yellow text-center px-6 font-comic text-2xl uppercase tracking-wider">
+                  MOTOR DE CENAS VIVAS PREMIUM
+                </div>
+                <div className="text-white text-center text-xs px-6 max-w-md font-sans">
+                  {livingLoadingText || 'Analisando semântica e renderizando camadas...'}
+                </div>
+              </div>
+            )}
+
+            {voicesLoading && !livingScenesLoading && (
               <div className="absolute inset-0 bg-black/95 flex flex-col items-center justify-center font-heading text-xl gap-4 rounded-3xl z-50 animate-fade-in">
                 <div className="text-7xl animate-bounce mb-2">📽️</div>
                 <div className="text-cartoon-yellow text-center px-6 font-comic text-2xl uppercase tracking-wider">

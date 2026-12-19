@@ -1,31 +1,15 @@
-import { GoogleGenAI, Type } from "@google/genai";
 import { AnimatedVideoProject, AnimatedScene } from "../types/animatedVideo";
-import { generateSpeech } from "./geminiService";
+import { generateSpeech, callServerGemini } from "./geminiService";
 
 const STORAGE_KEY = 'CINEASTA_ANIMATED_VIDEO_PROJECTS';
 const SHOTSTACK_KEY = 'CINEASTA_SHOTSTACK_API_KEY';
-const GEMINI_KEY = 'CINEASTA_GEMINI_API_KEY';
-
-// Get active Google AI instance (using passed custom key, localStorage key, or process.env)
-const getGenAIClient = (customKey?: string) => {
-  const apiKey = customKey || (typeof window !== 'undefined' ? localStorage.getItem(GEMINI_KEY) : null) || process.env.GEMINI_API_KEY || process.env.API_KEY || '';
-  return new GoogleGenAI({ 
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build-animated-studio',
-      }
-    }
-  });
-};
 
 /**
- * Tests connection and validity of Gemini API Key
+ * Tests connection and validity of server-side Gemini API Key
  */
-export async function testGeminiApiKey(keyToTest?: string): Promise<{ success: boolean; message: string }> {
+export async function testGeminiApiKey(): Promise<{ success: boolean; message: string }> {
   try {
-    const ai = getGenAIClient(keyToTest);
-    const result = await ai.models.generateContent({
+    const result = await callServerGemini({
       model: 'gemini-3.6-flash',
       contents: 'Teste de conexão rápido. Responda com a palavra OK.',
     });
@@ -54,15 +38,12 @@ export async function testGeminiApiKey(keyToTest?: string): Promise<{ success: b
 export async function deconstructScriptForAnimation(
   rawScript: string,
   aspectRatio: '9:16' | '16:9' = '9:16',
-  targetSceneDuration: number = 5,
-  customGeminiKey?: string
+  targetSceneDuration: number = 5
 ): Promise<{
   title: string;
   scenes: AnimatedScene[];
   youtubePromo: AnimatedVideoProject['youtubePromo'];
 }> {
-  const ai = getGenAIClient(customGeminiKey);
-
   const formatText = aspectRatio === '9:16' 
     ? 'Shorts Vertical 9:16 (YouTube Shorts / TikTok / Reels)' 
     : 'Vídeo Horizontal 16:9 (YouTube Standard)';
@@ -90,38 +71,38 @@ export async function deconstructScriptForAnimation(
   `;
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await callServerGemini({
       model: 'gemini-3.6-flash',
       contents: prompt,
       config: {
         responseMimeType: "application/json",
         responseSchema: {
-          type: Type.OBJECT,
+          type: 'OBJECT',
           properties: {
-            title: { type: Type.STRING },
+            title: { type: 'STRING' },
             scenes: {
-              type: Type.ARRAY,
+              type: 'ARRAY',
               items: {
-                type: Type.OBJECT,
+                type: 'OBJECT',
                 properties: {
-                  sceneNumber: { type: Type.NUMBER },
-                  durationSeconds: { type: Type.NUMBER },
-                  visualAnimationPrompt: { type: Type.STRING },
-                  narrationText: { type: Type.STRING },
-                  suggestedSFX: { type: Type.STRING }
+                  sceneNumber: { type: 'NUMBER' },
+                  durationSeconds: { type: 'NUMBER' },
+                  visualAnimationPrompt: { type: 'STRING' },
+                  narrationText: { type: 'STRING' },
+                  suggestedSFX: { type: 'STRING' }
                 },
                 required: ["sceneNumber", "durationSeconds", "visualAnimationPrompt", "narrationText"]
               }
             },
             youtubePromo: {
-              type: Type.OBJECT,
+              type: 'OBJECT',
               properties: {
-                titles: { type: Type.ARRAY, items: { type: Type.STRING } },
-                description: { type: Type.STRING },
-                tags: { type: Type.ARRAY, items: { type: Type.STRING } },
-                thumbnailPrompt: { type: Type.STRING },
-                thumbnailIdea: { type: Type.STRING },
-                thumbnailText: { type: Type.STRING }
+                titles: { type: 'ARRAY', items: { type: 'STRING' } },
+                description: { type: 'STRING' },
+                tags: { type: 'ARRAY', items: { type: 'STRING' } },
+                thumbnailPrompt: { type: 'STRING' },
+                thumbnailIdea: { type: 'STRING' },
+                thumbnailText: { type: 'STRING' }
               },
               required: ["titles", "description", "tags", "thumbnailPrompt", "thumbnailIdea", "thumbnailText"]
             }
@@ -429,21 +410,9 @@ export const animatedVideoStorage = {
     localStorage.setItem('SHOTSTACK_API_KEY', key);
   },
 
-  getGeminiApiKey: (): string => {
-    if (typeof window !== 'undefined') {
-      return localStorage.getItem(GEMINI_KEY) || 
-             localStorage.getItem('CINEASTA_GEMINI_KEY') || 
-             localStorage.getItem('GEMINI_API_KEY') || 
-             process.env.GEMINI_API_KEY || 
-             process.env.API_KEY || '';
-    }
-    return process.env.GEMINI_API_KEY || process.env.API_KEY || '';
-  },
+  getGeminiApiKey: (): string => '',
 
-  setGeminiApiKey: (key: string): void => {
-    localStorage.setItem(GEMINI_KEY, key);
-    localStorage.setItem('GEMINI_API_KEY', key);
-  },
+  setGeminiApiKey: (_key: string): void => {},
 
   // Short-term Memory & Auto-save draft methods
   getScriptDraft: (): string => {

@@ -1,19 +1,45 @@
 
-import { GoogleGenAI, Modality, Type } from "@google/genai";
-import { Avatar, StoryChapter } from "../types";
+import { Avatar, StoryChapter, LivingSceneConfig, LivingSceneLayer } from "../types";
 
-// --- CONFIGURAÇÃO DO CLIENTE ---
+// --- CONFIGURAÇÃO DO CLIENTE (VIA SERVIDOR) ---
 
-// Initialize GoogleGenAI with either GEMINI_API_KEY or API_KEY.
-const apiKey = process.env.GEMINI_API_KEY || process.env.API_KEY;
-const ai = new GoogleGenAI({ 
-  apiKey,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    }
+const Modality = {
+  AUDIO: 'AUDIO',
+} as const;
+
+const Type = {
+  OBJECT: 'OBJECT',
+  ARRAY: 'ARRAY',
+  STRING: 'STRING',
+  INTEGER: 'INTEGER',
+  NUMBER: 'NUMBER',
+  BOOLEAN: 'BOOLEAN',
+} as const;
+
+export interface ServerGeminiResponse {
+  text?: string;
+  candidates?: any[];
+}
+
+export const callServerGemini = async (payload: {
+  model: string;
+  contents: any;
+  config?: Record<string, any>;
+}): Promise<ServerGeminiResponse> => {
+  const res = await fetch('/api/gemini/generate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err: any = new Error(data?.error || `Erro na API do Gemini (HTTP ${res.status})`);
+    err.status = data?.status || res.status;
+    throw err;
   }
-});
+  return data;
+};
 
 // Helper para converter códigos de idioma para nomes completos que a IA entende bem
 const getLanguageName = (langCode: string): string => {
@@ -88,7 +114,7 @@ const cleanAndParseJSON = (text: string | undefined): any => {
 
 export const analyzeFaceForAvatar = async (base64Image: string, characterName: string = ''): Promise<string> => {
   try {
-    const response = await ai.models.generateContent({
+    const response = await callServerGemini({
       model: 'gemini-3.6-flash',
       contents: {
         parts: [
@@ -126,7 +152,7 @@ export const generateCaricatureImage = async (description: string): Promise<stri
   const prompt = `cute 3d disney pixar character, ${description}, white background, soft lighting, 4k, clean composition. STRICT CONSTRAINT: Absolutely ZERO text, no letters, no words, no logos, no watermark, no captions, pure visual art`;
   
   try {
-    const response = await ai.models.generateContent({
+    const response = await callServerGemini({
       model: 'gemini-3.1-flash-lite-image',
       contents: [{ parts: [{ text: prompt }] }],
       config: {
@@ -153,7 +179,7 @@ export const generateChapterIllustration = async (visualDescription: string, cha
   const prompt = `children book illustration, vibrant 3d pixar style, colorful, cute, highly detailed cinematic lighting, ${visualDescription}, featuring ${charactersDescription}. STRICT CONSTRAINT: Pure visual illustration. Absolutely ZERO text, no letters, no words, no logos, no watermark, no captions, no residual prompt text or vector coordinates`;
   
   try {
-    const response = await ai.models.generateContent({
+    const response = await callServerGemini({
       model: 'gemini-3.1-flash-lite-image',
       contents: [{ parts: [{ text: prompt }] }],
       config: {
@@ -182,7 +208,7 @@ export const generateYoutubeThumbnailImage = async (thumbnailPrompt: string, cha
   const prompt = `A highly engaging professional YouTube thumbnail background, vibrant colors, epic dramatic lighting, highly detailed 3D Pixar style, featuring ${charactersDescription}. The scene is: ${thumbnailPrompt}. The composition is clean, high contrast, perfect for YouTube Kids. STRICT CONSTRAINT: Absolutely ZERO text, no letters, no words, no logos, no watermark, no captions on the image itself, keep composition completely clean for external overlays.`;
   
   try {
-    const response = await ai.models.generateContent({
+    const response = await callServerGemini({
       model: 'gemini-3.1-flash-lite-image',
       contents: [{ parts: [{ text: prompt }] }],
       config: {
@@ -394,7 +420,7 @@ export const generateStory = async (
   `;
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await callServerGemini({
       model: 'gemini-3.6-flash',
       contents: prompt,
       config: {
@@ -473,7 +499,7 @@ export const generatePedagogicalStory = async (situation: string, goal: string, 
   `;
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await callServerGemini({
       model: 'gemini-3.6-flash',
       contents: prompt,
       config: {
@@ -512,7 +538,7 @@ export const generateSpeech = async (text: string, voiceName: string = 'Kore'): 
   const cleanSpeechText = sanitizeScriptText(text) || text;
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await callServerGemini({
       model: 'gemini-3.1-flash-tts-preview',
       contents: [{ parts: [{ text: cleanSpeechText }] }],
       config: {
@@ -577,7 +603,7 @@ export const generateYoutubePromo = async (title: string, chaptersText: string, 
   };
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await callServerGemini({
       model: 'gemini-3.6-flash',
       contents: prompt,
       config: {
@@ -674,12 +700,198 @@ export const generateAnimateDiffScript = async (
   };
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await callServerGemini({
       model: 'gemini-3.6-flash',
       contents: prompt,
       config: {
         responseMimeType: 'application/json',
         responseSchema: animateDiffSchema,
+      }
+    });
+
+    return cleanAndParseJSON(response.text);
+  } catch (error) {
+    handleGenAIError(error);
+    throw error;
+  }
+};
+
+export interface LivingScenePackageResponse {
+  story_analysis: {
+    epoca: string;
+    local: string;
+    tema_central: string;
+    mood_visual: string;
+  };
+  background_prompt: string;
+  layers: {
+    id: string;
+    asset_prompt: string;
+    justificativa_coerencia: string;
+    movement_type: 'walk_across' | 'enter_and_stay' | 'fly_across' | 'trot_across';
+    direction: 'left_to_right' | 'right_to_left';
+    altitude: 'ground' | 'sky';
+    animation?: 'pop_bounce' | 'bounce' | 'slide_in' | 'float' | 'sway' | 'walk_across' | 'enter_and_stay' | 'fly_across';
+    enter_at_seconds: number;
+    duration_seconds: number;
+    position: { x: number; y: number; scale: number };
+  }[];
+  title_animation: 'cineasta_kids_gold_pop' | string;
+}
+
+export const generateLayerStickerImage = async (assetPrompt: string): Promise<string> => {
+  const prompt = `${assetPrompt}, full body, complete character or animal visible walking or moving in clean side profile view facing strictly to the RIGHT toward the right edge of the frame, isolated on solid pure plain white background #FFFFFF, vibrant saturated colors, 3D Pixar children animated movie style, high resolution. STRICT CONSTRAINT: Must face RIGHT (never left, never back view), zero text, no letters, no words, clean solid plain white background`;
+  try {
+    const response = await callServerGemini({
+      model: 'gemini-3.1-flash-lite-image',
+      contents: [{ parts: [{ text: prompt }] }],
+      config: {
+        imageConfig: {
+          aspectRatio: "1:1"
+        }
+      }
+    });
+
+    for (const part of response.candidates?.[0]?.content?.parts || []) {
+      if (part.inlineData) {
+        return `data:image/png;base64,${part.inlineData.data}`;
+      }
+    }
+    throw new Error("Sticker generation failed");
+  } catch (error) {
+    console.error("Gemini Sticker Gen failed, using Pollinations:", error);
+    const seed = Math.floor(Math.random() * 99999);
+    return `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=512&height=512&seed=${seed}&nologo=true&model=flux`;
+  }
+};
+
+export const generateLayerBackgroundImage = async (backgroundPrompt: string, aspectRatio: '16:9' | '9:16' = '16:9'): Promise<string> => {
+  const prompt = `${backgroundPrompt}. STRICT CONSTRAINT: Empty scene, no characters, no people, no animals, absolutely ZERO text, no words, no letters, no logos, no watermark, pure background art`;
+  try {
+    const response = await callServerGemini({
+      model: 'gemini-3.1-flash-lite-image',
+      contents: [{ parts: [{ text: prompt }] }],
+      config: {
+        imageConfig: {
+          aspectRatio: aspectRatio === '9:16' ? '3:4' : '16:9'
+        }
+      }
+    });
+
+    for (const part of response.candidates?.[0]?.content?.parts || []) {
+      if (part.inlineData) {
+        return `data:image/png;base64,${part.inlineData.data}`;
+      }
+    }
+    throw new Error("Background generation failed");
+  } catch (error) {
+    console.error("Gemini Background Gen failed, using Pollinations:", error);
+    const seed = Math.floor(Math.random() * 99999);
+    const width = aspectRatio === '9:16' ? 600 : 1024;
+    const height = aspectRatio === '9:16' ? 1024 : 600;
+    return `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=${width}&height=${height}&seed=${seed}&nologo=true&model=flux`;
+  }
+};
+
+export const generateLivingScenePackage = async (
+  storyText: string,
+  theme: string = '',
+  charactersDesc: string = ''
+): Promise<LivingScenePackageResponse> => {
+  const prompt = `
+Você é o DIRETOR DE ANIMAÇÃO DE CENAS VIVAS do Cineasta Kids. Sua função é transformar a história em um pacote de ATORES DE CENA EM MOVIMENTO REAL (animais e personagens caminhando e participando ativamente da história).
+
+REGRAS DE OURO - NUNCA QUEBRE:
+1. ATORES EM MOVIMENTO REAL (ZERO SELOS ESTÁTICOS): Os elementos NÃO são selos ou adesivos fixos nos cantos da tela. Eles são ANIMAIS e PERSONAGENS que ATRAVESSAM A TELA CAMINHANDO (walk_across) ou ENTRAM ANDANDO e param para participar (enter_and_stay), ou VOAM (fly_across).
+2. COERÊNCIA TEMÁTICA TOTAL: Apenas crie animais e personagens que pertençam ao universo da história. Se for floresta: leão, raposa, macaco, passarinho. Se for conto de fadas: cavalinho, coelho, princesa. Zero anacronismos.
+3. VISTA DE PERFIL (PROFILE SIDE VIEW): Para que o animal/personagem pareça estar realmente andando pelo cenário, o asset_prompt DEVE especificar: "full body profile side view of [animal/personagem] walking, Pixar 3D animated style, isolated on clean solid pure white background #FFFFFF".
+4. SINCRONIA COM A NARRATIVA: Identifique o momento da história em que cada animal/ação acontece e configure enter_at_seconds para sincronizar com a narração (ex: 0.5s para o primeiro, 3.5s para o segundo).
+5. DURAÇÃO DA TRAVESSIA: duration_seconds deve ser de 5.0 a 8.0 segundos para um passo natural e cadenciado.
+6. ALTITUDE: Animais terrestres usam altitude "ground" (ficam no chão do cenário). Aves/insetos usam altitude "sky" (voam no céu).
+7. NÚMERO DE ATORES: 1 a 3 atores dinâmicos por cena para garantir clareza visual e foco das crianças.
+
+FORMATO DE SAÍDA OBRIGATÓRIO - JSON PURO:
+{
+  "story_analysis": {
+    "epoca": "string",
+    "local": "string",
+    "tema_central": "string",
+    "mood_visual": "string"
+  },
+  "background_prompt": "empty scenic background of [local da historia], 3D Pixar children animated movie background, empty floor, no characters, no animals, beautiful lighting",
+  "layers": [
+    {
+      "id": "animal_principal",
+      "asset_prompt": "full body profile side view of a cute friendly [animal/personagem citado] walking, Pixar 3D style, vibrant colors, isolated on solid pure plain white background #FFFFFF",
+      "justificativa_coerencia": "animal/personagem protagonista da ação citada na narração",
+      "movement_type": "walk_across",
+      "direction": "left_to_right",
+      "altitude": "ground",
+      "enter_at_seconds": 0.5,
+      "duration_seconds": 6.5,
+      "position": {"x": 50, "y": 70, "scale": 0.85}
+    }
+  ],
+  "title_animation": "cineasta_kids_gold_pop"
+}
+
+HISTÓRIA: ${storyText}
+${theme ? `Tema da história: ${theme}` : ''}
+${charactersDesc ? `Personagens da história: ${charactersDesc}` : ''}
+`;
+
+  const livingSceneSchema = {
+    type: Type.OBJECT,
+    properties: {
+      story_analysis: {
+        type: Type.OBJECT,
+        properties: {
+          epoca: { type: Type.STRING },
+          local: { type: Type.STRING },
+          tema_central: { type: Type.STRING },
+          mood_visual: { type: Type.STRING }
+        },
+        required: ["epoca", "local", "tema_central", "mood_visual"]
+      },
+      background_prompt: { type: Type.STRING },
+      layers: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            id: { type: Type.STRING },
+            asset_prompt: { type: Type.STRING },
+            justificativa_coerencia: { type: Type.STRING },
+            movement_type: { type: Type.STRING, enum: ["walk_across", "enter_and_stay", "fly_across", "trot_across"] },
+            direction: { type: Type.STRING, enum: ["left_to_right", "right_to_left"] },
+            altitude: { type: Type.STRING, enum: ["ground", "sky"] },
+            enter_at_seconds: { type: Type.NUMBER },
+            duration_seconds: { type: Type.NUMBER },
+            position: {
+              type: Type.OBJECT,
+              properties: {
+                x: { type: Type.NUMBER },
+                y: { type: Type.NUMBER },
+                scale: { type: Type.NUMBER }
+              },
+              required: ["x", "y", "scale"]
+            }
+          },
+          required: ["id", "asset_prompt", "justificativa_coerencia", "movement_type", "direction", "altitude", "enter_at_seconds", "duration_seconds", "position"]
+        }
+      },
+      title_animation: { type: Type.STRING }
+    },
+    required: ["story_analysis", "background_prompt", "layers", "title_animation"]
+  };
+
+  try {
+    const response = await callServerGemini({
+      model: 'gemini-3.6-flash',
+      contents: prompt,
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: livingSceneSchema,
       }
     });
 
