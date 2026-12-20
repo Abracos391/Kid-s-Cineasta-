@@ -1,13 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Story, StoryChapter, Avatar, LivingSceneLayer, LivingSceneConfig } from '../types';
+import { Story, StoryChapter, Avatar, LivingSceneLayer, LivingSceneConfig, DialogueTurn } from '../types';
 import Button from './ui/Button';
 import Card from './ui/Card';
 import {
   generateSpeech,
+  generateDialogueTurnAudio,
   generateLivingScenePackage,
   generateLayerBackgroundImage,
   generateLayerStickerImage,
 } from '../services/geminiService';
+import { accumulateUsage } from '../services/storyDirectionConfig';
 import { dbService } from '../services/dbService';
 import { useAuth } from '../context/AuthContext';
 import {
@@ -19,9 +21,35 @@ import {
   decodeBase64PCMToAudioBuffer,
   renderMotionSceneFrame,
   getPreferredVideoMimeType,
+  getFileExtensionForMimeType,
+  getVideoFormatLabel,
   processStickerChromaKey,
   convertAssetToTransparentPng,
+  CastAvatarRenderItem,
+  ActiveSpeakerInfo,
 } from '../services/cineastaMotionEngine';
+import {
+  extractRawPCMBytes,
+  buildWavBlobFromPCMChunks,
+  attachSilentKeepAlive,
+  startGentleAmbientMusicBed,
+  AmbientMusicBed,
+} from '../services/audioUtils';
+import { buildStoryParadePlans, processAvatarCutout } from '../services/characterParadeEngine';
+
+interface VoiceFailureItem {
+  sceneIndex: number;
+  turnIndex: number;
+  speakerName: string;
+  reason: string;
+}
+
+interface VoicePreparationResult {
+  ok: boolean;
+  story: Story;
+  chapters: StoryChapter[];
+  failedTurns: VoiceFailureItem[];
+}
 
 interface CineastaPlayerProps {
   story: Story;
@@ -29,8 +57,6 @@ interface CineastaPlayerProps {
   onUpdateStory?: (updatedStory: Story) => void;
   initialMode?: 'selection' | 'playback' | 'record';
 }
-
-const CINEMA_MUSIC_URL = 'https://cdn.jsdelivr.net/gh/shotstack/test-media@main/audio/happy.mp3';
 
 export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
   story,
@@ -47,11 +73,32 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
   const [motionPreset, setMotionPreset] = useState<MotionPreset>('calmo');
   const [motionMode, setMotionMode] = useState<MotionMode>('premium'); // 'free' | 'premium'
   const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyle>('karaoke'); // 'karaoke' | 'clean' | 'classic'
+  const [paradeEnabled, setParadeEnabled] = useState<boolean>(true); // Desfile Surpresa dos Personagens Falantes
+  const isPaidPlan = user?.plan === 'premium' || user?.plan === 'enterprise';
+  const [removeAppBrand, setRemoveAppBrand] = useState<boolean>(isPaidPlan);
+  const hasInitializedBrandRef = useRef<boolean>(false);
+  useEffect(() => {
+    if (!hasInitializedBrandRef.current && user) {
+      setRemoveAppBrand(isPaidPlan);
+      hasInitializedBrandRef.current = true;
+    } else if (!isPaidPlan && removeAppBrand) {
+      setRemoveAppBrand(false);
+    }
+  }, [user, isPaidPlan, removeAppBrand]);
+  const resolveTitleAnimation = (chapter?: StoryChapter): string => {
+    if (isPaidPlan && removeAppBrand) return 'none';
+    if (!isPaidPlan) return 'cineasta_kids_gold_pop';
+    return (
+      chapter?.livingScene?.titleAnimation ||
+      (motionMode === 'premium' ? 'cineasta_kids_gold_pop' : 'none')
+    );
+  };
   const [selectedVoice, setSelectedVoice] = useState<string>(story.voiceName || 'Puck');
   const [aspectRatio, setAspectRatio] = useState<'16:9' | '9:16'>(story.videoAspectRatio || '16:9');
 
   // Playback Control States
   const [currentChapterIndex, setCurrentChapterIndex] = useState(0);
+  const [currentTurnIndex, setCurrentTurnIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   const [voicesLoading, setVoicesLoading] = useState(false);
@@ -60,7 +107,16 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
   // Export / Recording States
   const [recordProgress, setRecordProgress] = useState(0);
   const [recordStatus, setRecordStatus] = useState<'idle' | 'preparing' | 'recording' | 'finished' | 'error'>('idle');
+  const [recordStatusText, setRecordStatusText] = useState('');
+  const [exportErrorMessage, setExportErrorMessage] = useState<string | null>(null);
   const [recordedVideoUrl, setRecordedVideoUrl] = useState<string | null>(null);
+  const [recordedMimeType, setRecordedMimeType] = useState<string>('video/webm');
+
+  // Always holds the freshest story snapshot (prevents stale closure bugs after dubbing)
+  const latestStoryRef = useRef<Story>(story);
+  useEffect(() => {
+    latestStoryRef.current = story;
+  }, [story]);
 
   // Live Canvas and Audio References
   const liveCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -69,33 +125,49 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
   const particleSystemRef = useRef<MotionParticleSystem>(new MotionParticleSystem('calmo', 1280, 720));
 
   const narratorAudioRef = useRef<HTMLAudioElement | null>(null);
-  const bgMusicAudioRef = useRef<HTMLAudioElement | null>(null);
+  const liveMusicCtxRef = useRef<AudioContext | null>(null);
+  const liveMusicBedRef = useRef<AmbientMusicBed | null>(null);
   const activeBlobUrlRef = useRef<string | null>(null);
+  const recordedVideoUrlRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    recordedVideoUrlRef.current = recordedVideoUrl;
+  }, [recordedVideoUrl]);
 
   // Cached Preloaded Images
   const preloadedChapterImages = useRef<Map<number, HTMLImageElement>>(new Map());
   const preloadedAvatarImages = useRef<HTMLImageElement[]>([]);
+  const preloadedCastAvatars = useRef<CastAvatarRenderItem[]>([]);
   const preloadedLivingLayers = useRef<Map<number, { layer: LivingSceneLayer; img: HTMLImageElement | HTMLCanvasElement }[]>>(new Map());
 
   const chapters = story.chapters || [];
   const currentChapter = chapters[currentChapterIndex];
+  const hasDialogueTurns = chapters.some((c) => Array.isArray(c.dialogueTurns) && c.dialogueTurns.length > 0);
+  const currentTurns = currentChapter?.dialogueTurns || [];
+  const activeTurn: DialogueTurn | undefined =
+    hasDialogueTurns && currentTurns.length > 0
+      ? currentTurns[Math.min(currentTurnIndex, currentTurns.length - 1)]
+      : undefined;
 
   // Living Scene Generation States
   const [livingScenesLoading, setLivingScenesLoading] = useState(false);
   const [livingLoadingText, setLivingLoadingText] = useState('');
 
-  // Initialize Background Ambient Music
+  // Cleanup on unmount
   useEffect(() => {
-    const music = new Audio(CINEMA_MUSIC_URL);
-    music.loop = true;
-    music.volume = 0.15;
-    bgMusicAudioRef.current = music;
-
     return () => {
-      music.pause();
+      if (liveMusicBedRef.current) {
+        liveMusicBedRef.current.stop();
+        liveMusicBedRef.current = null;
+      }
+      if (liveMusicCtxRef.current) {
+        liveMusicCtxRef.current.close().catch(() => {});
+        liveMusicCtxRef.current = null;
+      }
       if (narratorAudioRef.current) narratorAudioRef.current.pause();
       if (liveAnimRef.current) cancelAnimationFrame(liveAnimRef.current);
       if (activeBlobUrlRef.current) URL.revokeObjectURL(activeBlobUrlRef.current);
+      if (recordedVideoUrlRef.current) URL.revokeObjectURL(recordedVideoUrlRef.current);
       if ('speechSynthesis' in window) {
         window.speechSynthesis.cancel();
       }
@@ -104,13 +176,13 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
 
   // Update Mute Status
   useEffect(() => {
-    if (bgMusicAudioRef.current) {
-      bgMusicAudioRef.current.volume = isMuted ? 0 : 0.15;
+    if (liveMusicBedRef.current) {
+      liveMusicBedRef.current.setGain(isMuted || !isPlaying || mode !== 'playback' ? 0 : 0.04, 0.15);
     }
     if (narratorAudioRef.current) {
       narratorAudioRef.current.volume = isMuted ? 0 : 1.0;
     }
-  }, [isMuted]);
+  }, [isMuted, isPlaying, mode]);
 
   // Update Particle System preset when changed
   useEffect(() => {
@@ -128,119 +200,223 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
           preloadedChapterImages.current.set(i, img);
         }
 
-        // Preload Living Scene Layers with Auto Chroma Key
+        // Preload Living Scene Layers with border flood-fill cutout (falls back to chroma key if needed)
         if (chap.livingScene?.layers && chap.livingScene.layers.length > 0) {
           const loadedLayers: { layer: LivingSceneLayer; img: HTMLImageElement | HTMLCanvasElement }[] = [];
           for (const l of chap.livingScene.layers) {
             if (l.imageUrl) {
               const lImg = await preloadImageSafe(l.imageUrl);
-              const cleanCanvas = processStickerChromaKey(lImg);
+              const layerCutout = processAvatarCutout(lImg);
+              const cleanCanvas =
+                layerCutout.mode === 'transparent_sprite'
+                  ? layerCutout.canvas
+                  : processStickerChromaKey(lImg);
               loadedLayers.push({ layer: l, img: cleanCanvas });
             }
           }
           preloadedLivingLayers.current.set(i, loadedLayers);
         }
       }
-      // Preload Avatar Images
+      // Preload Cast Avatar Images with cached full-body transparent cutouts (zero extra API cost!)
       if (story.characters && story.characters.length > 0) {
         const avImgs: HTMLImageElement[] = [];
-        for (const char of story.characters.slice(0, 2)) {
+        const castItems: CastAvatarRenderItem[] = [];
+        for (const char of story.characters.slice(0, 5)) {
           if (char.imageUrl) {
             const img = await preloadImageSafe(char.imageUrl);
-            avImgs.push(img);
+            const cutout = processAvatarCutout(img);
+            if (avImgs.length < 2) avImgs.push(img);
+            castItems.push({ id: char.id, name: char.name, img, cutout });
           }
         }
         preloadedAvatarImages.current = avImgs;
+        preloadedCastAvatars.current = castItems;
       }
     };
     preloadAll();
   }, [story]);
 
-  // Convert Base64 PCM to playable WAV Blob URL
+  // Convert Base64 PCM to playable WAV Blob URL (safe alignment + RIFF header stripping)
   const pcmToWavUrl = (base64PCM: string, sampleRate = 24000): string => {
     if (activeBlobUrlRef.current) {
-      URL.revokeObjectURL(activeBlobUrlRef.current);
+      const oldUrl = activeBlobUrlRef.current;
+      window.setTimeout(() => URL.revokeObjectURL(oldUrl), 1500);
     }
-    const cleanBase64 = base64PCM.includes('base64,') ? base64PCM.split('base64,')[1] : base64PCM;
-    const binaryString = window.atob(cleanBase64.trim());
-    const len = binaryString.length;
-
-    const pcmBuffer = new Uint8Array(len);
-    for (let i = 0; i < len; i++) {
-      pcmBuffer[i] = binaryString.charCodeAt(i);
-    }
-
-    const wavHeader = new ArrayBuffer(44);
-    const view = new DataView(wavHeader);
-    const writeString = (offset: number, str: string) => {
-      for (let i = 0; i < str.length; i++) {
-        view.setUint8(offset + i, str.charCodeAt(i));
-      }
-    };
-
-    const numChannels = 1;
-    const bitsPerSample = 16;
-    const fileSize = 36 + len;
-
-    writeString(0, 'RIFF');
-    view.setUint32(4, fileSize, true);
-    writeString(8, 'WAVE');
-    writeString(12, 'fmt ');
-    view.setUint32(16, 16, true);
-    view.setUint16(20, 1, true); // PCM
-    view.setUint16(22, numChannels, true);
-    view.setUint32(24, sampleRate, true);
-    view.setUint32(28, sampleRate * numChannels * (bitsPerSample / 8), true);
-    view.setUint16(32, numChannels * (bitsPerSample / 8), true);
-    view.setUint16(34, bitsPerSample, true);
-    writeString(36, 'data');
-    view.setUint32(40, len, true);
-
-    const blob = new Blob([wavHeader, pcmBuffer], { type: 'audio/wav' });
+    const { bytes, sampleRate: parsedRate } = extractRawPCMBytes(base64PCM, sampleRate);
+    const blob = buildWavBlobFromPCMChunks([bytes], parsedRate);
     const url = URL.createObjectURL(blob);
     activeBlobUrlRef.current = url;
     return url;
   };
 
-  // Ensure all chapters have generated speech tracks before recording or playing
-  const ensureAllVoicesGenerated = async (overrideVoice?: string): Promise<boolean> => {
+  // Ensure all chapters/dialogue turns have generated speech tracks before recording or playing.
+  // Returns the freshly updated story/chapters directly so callers never read stale React closures.
+  const ensureAllVoicesGenerated = async (overrideVoice?: string): Promise<VoicePreparationResult> => {
+    const baseStory = latestStoryRef.current;
     const voiceToUse = overrideVoice || selectedVoice;
     setVoicesLoading(true);
     setVoiceLoadingText('Preparando dublagens mágicas...');
 
-    const updatedChapters = [...story.chapters];
+    const updatedChapters: StoryChapter[] = (baseStory.chapters || []).map((c) => ({
+      ...c,
+      dialogueTurns: c.dialogueTurns ? c.dialogueTurns.map((t) => ({ ...t })) : undefined,
+    }));
     let hasUpdates = false;
+    let usage = baseStory.usageMetrics;
+    const failedTurns: VoiceFailureItem[] = [];
 
-    for (let i = 0; i < updatedChapters.length; i++) {
-      const chap = updatedChapters[i];
-      if (!chap.generatedAudio) {
-        setVoiceLoadingText(`Dublando Cena ${i + 1} de ${updatedChapters.length}...`);
-        try {
-          const audio = await generateSpeech(chap.text, voiceToUse);
-          if (audio) {
-            updatedChapters[i] = { ...chap, generatedAudio: audio };
-            hasUpdates = true;
-          }
-        } catch (err) {
-          console.warn(`Erro ao narrar cena ${i + 1}:`, err);
-        }
-      }
-    }
+    const storyHasDialogues = updatedChapters.some(
+      (c) => Array.isArray(c.dialogueTurns) && c.dialogueTurns.length > 0
+    );
 
-    if (hasUpdates) {
-      const updatedStory = { ...story, chapters: updatedChapters, voiceName: voiceToUse };
-      if (onUpdateStory) onUpdateStory(updatedStory);
+    const persistSnapshot = async (snapshot: Story) => {
+      latestStoryRef.current = snapshot;
+      if (onUpdateStory) onUpdateStory(snapshot);
       if (user) {
         try {
-          await dbService.updateStory(user.id, updatedStory);
+          await dbService.updateStory(user.id, snapshot);
         } catch (e) {
           console.error('Erro ao salvar no banco:', e);
         }
       }
+    };
+
+    const waitMs = (ms: number) => new Promise((r) => window.setTimeout(r, ms));
+
+    if (storyHasDialogues) {
+      const missingCount = updatedChapters.reduce(
+        (acc, ch) =>
+          acc + (ch.dialogueTurns ? ch.dialogueTurns.filter((t) => !t.generatedAudio).length : 0),
+        0
+      );
+      let doneCount = 0;
+
+      for (let i = 0; i < updatedChapters.length; i++) {
+        const chap = updatedChapters[i];
+        if (!chap.dialogueTurns || chap.dialogueTurns.length === 0) continue;
+
+        for (let j = 0; j < chap.dialogueTurns.length; j++) {
+          const turn = chap.dialogueTurns[j];
+          if (turn.generatedAudio) continue;
+
+          doneCount++;
+          const label = `Dublando ${turn.speakerName} (${doneCount}/${missingCount || 1}) — Cena ${i + 1}...`;
+          setVoiceLoadingText(label);
+          setRecordStatusText(label);
+
+          const fallbackVoice =
+            turn.speakerType === 'narrator'
+              ? baseStory.narratorVoiceName || voiceToUse || 'Orus'
+              : baseStory.direction?.characterDirections.find((d) => d.avatarId === turn.avatarId)?.voiceName ||
+                voiceToUse ||
+                'Kore';
+
+          try {
+            const res = await generateDialogueTurnAudio(
+              { ...turn, voiceName: turn.voiceName || fallbackVoice },
+              fallbackVoice
+            );
+
+            if (res.audioBase64) {
+              chap.dialogueTurns[j] = {
+                ...turn,
+                voiceName: turn.voiceName || fallbackVoice,
+                generatedAudio: res.audioBase64,
+              };
+              usage = accumulateUsage(usage, 'cinematic', {
+                ttsModel: res.model,
+                ttsCalls: 1,
+                ttsChars: res.chars,
+                ttsInputTokens: res.inputTokens,
+                ttsOutputTokens: res.outputTokens,
+              });
+              hasUpdates = true;
+            } else {
+              failedTurns.push({
+                sceneIndex: i,
+                turnIndex: j,
+                speakerName: turn.speakerName,
+                reason: 'Áudio vazio retornado pela IA.',
+              });
+            }
+          } catch (err: any) {
+            console.warn(`Erro ao dublar fala ${turn.id} (${turn.speakerName}):`, err);
+            failedTurns.push({
+              sceneIndex: i,
+              turnIndex: j,
+              speakerName: turn.speakerName,
+              reason: err?.message || 'Falha na síntese de voz.',
+            });
+          }
+
+          // Gentle pacing between sequential calls to prevent rate-limit bursts on 5-avatar stories
+          if (doneCount < missingCount) {
+            await waitMs(220);
+          }
+        }
+      }
+    } else {
+      for (let i = 0; i < updatedChapters.length; i++) {
+        const chap = updatedChapters[i];
+        if (!chap.generatedAudio) {
+          const label = `Dublando Cena ${i + 1} de ${updatedChapters.length}...`;
+          setVoiceLoadingText(label);
+          setRecordStatusText(label);
+          try {
+            const audio = await generateSpeech(chap.text, voiceToUse);
+            if (audio) {
+              updatedChapters[i] = { ...chap, generatedAudio: audio };
+              usage = accumulateUsage(usage, 'legacy', {
+                ttsCalls: 1,
+                ttsChars: chap.text.length,
+              });
+              hasUpdates = true;
+            } else {
+              failedTurns.push({
+                sceneIndex: i,
+                turnIndex: 0,
+                speakerName: `Cena ${i + 1}`,
+                reason: 'Áudio vazio retornado pela IA.',
+              });
+            }
+          } catch (err: any) {
+            console.warn(`Erro ao narrar cena ${i + 1}:`, err);
+            failedTurns.push({
+              sceneIndex: i,
+              turnIndex: 0,
+              speakerName: `Cena ${i + 1}`,
+              reason: err?.message || 'Falha na narração.',
+            });
+          }
+
+          if (i < updatedChapters.length - 1) {
+            await waitMs(220);
+          }
+        }
+      }
+    }
+
+    const updatedStory: Story = {
+      ...baseStory,
+      chapters: updatedChapters,
+      voiceName: voiceToUse,
+      usageMetrics: usage,
+    };
+
+    // Always persist partial successes so generated (and billed) voice tracks are never lost
+    if (hasUpdates) {
+      await persistSnapshot(updatedStory);
+    } else {
+      latestStoryRef.current = updatedStory;
     }
 
     setVoicesLoading(false);
-    return true;
+    return {
+      ok: failedTurns.length === 0,
+      story: updatedStory,
+      chapters: updatedChapters,
+      failedTurns,
+    };
   };
 
   // Generate Layered Living Scenes with Semantic Coherence (Atores em Movimento Real)
@@ -307,7 +483,8 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
     }
 
     if (hasUpdates) {
-      const updatedStory = { ...story, chapters: updatedChapters };
+      const updatedStory = { ...latestStoryRef.current, chapters: updatedChapters };
+      latestStoryRef.current = updatedStory;
       if (onUpdateStory) onUpdateStory(updatedStory);
       if (user) {
         try {
@@ -326,15 +503,17 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
   const handleVoiceChange = async (voice: string) => {
     setSelectedVoice(voice);
     setIsPlaying(false);
-    const updatedChapters = story.chapters.map((chap) => ({
+    const base = latestStoryRef.current;
+    const updatedChapters = (base.chapters || []).map((chap) => ({
       ...chap,
       generatedAudio: undefined,
     }));
     const updatedStory = {
-      ...story,
+      ...base,
       voiceName: voice,
       chapters: updatedChapters,
     };
+    latestStoryRef.current = updatedStory;
     if (onUpdateStory) onUpdateStory(updatedStory);
     if (user) {
       try {
@@ -349,7 +528,8 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
   // Change Aspect Ratio
   const handleAspectRatioChange = async (ratio: '16:9' | '9:16') => {
     setAspectRatio(ratio);
-    const updatedStory = { ...story, videoAspectRatio: ratio };
+    const updatedStory = { ...latestStoryRef.current, videoAspectRatio: ratio };
+    latestStoryRef.current = updatedStory;
     if (onUpdateStory) onUpdateStory(updatedStory);
     if (user) {
       try {
@@ -362,15 +542,53 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
 
   // Start Interactive Live Playback Mode
   const startPlaybackMode = async () => {
-    await ensureAllVoicesGenerated();
+    const prep = await ensureAllVoicesGenerated();
+    if (!prep.ok) {
+      setExportErrorMessage(
+        `${prep.failedTurns.length} fala(s) não puderam ser dubladas agora (${prep.failedTurns
+          .slice(0, 3)
+          .map((f) => f.speakerName)
+          .join(', ')}). Tente novamente em alguns instantes.`
+      );
+      setRecordStatus('error');
+      setMode('record');
+      return;
+    }
     setMode('playback');
     setCurrentChapterIndex(0);
+    setCurrentTurnIndex(0);
     setIsPlaying(true);
   };
 
-  // Live Canvas Interactive Loop in Playback Mode
+  // Start/resume lightweight local Web Audio ambient music bed during live playback
+  const ensureLiveMusicBed = async () => {
+    if (!liveMusicCtxRef.current || liveMusicCtxRef.current.state === 'closed') {
+      const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
+      liveMusicCtxRef.current = new AudioContextClass();
+    }
+    const ctx = liveMusicCtxRef.current;
+    if (ctx.state === 'suspended') {
+      try {
+        await ctx.resume();
+      } catch {
+        // autoplay policy
+      }
+    }
+    if (!liveMusicBedRef.current) {
+      liveMusicBedRef.current = startGentleAmbientMusicBed(ctx, ctx.destination, isMuted ? 0 : 0.04);
+    } else {
+      liveMusicBedRef.current.setGain(isMuted ? 0 : 0.04, 0.2);
+    }
+  };
+
+  // Live Canvas Interactive Loop in Playback Mode (supports both legacy chapters and multi-character dialogueTurns)
   useEffect(() => {
-    if (mode !== 'playback') return;
+    if (mode !== 'playback') {
+      if (liveMusicBedRef.current) {
+        liveMusicBedRef.current.setGain(0, 0.15);
+      }
+      return;
+    }
 
     const canvas = liveCanvasRef.current;
     if (!canvas) return;
@@ -383,101 +601,162 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    let sceneStartTime = Date.now();
-    let duration = 6500;
+    const liveChapters = latestStoryRef.current.chapters || [];
+    const activeChapter = liveChapters[currentChapterIndex];
+    const activeHasTurns = liveChapters.some((c) => Array.isArray(c.dialogueTurns) && c.dialogueTurns.length > 0);
+
+    let itemStartTime = Date.now();
+    let itemDuration = 5500;
+    let cancelled = false;
+    let advanceTimer: number | null = null;
 
     // Load Image for current chapter
     let currentImg = preloadedChapterImages.current.get(currentChapterIndex);
-    if (!currentImg && currentChapter?.generatedImage) {
-      preloadImageSafe(currentChapter.generatedImage).then((img) => {
+    if (!currentImg && activeChapter?.generatedImage) {
+      preloadImageSafe(activeChapter.generatedImage).then((img) => {
         preloadedChapterImages.current.set(currentChapterIndex, img);
       });
     }
 
-    // Audio Playback
+    // Stop previous audio cleanly (zero overlap)
     if (narratorAudioRef.current) {
       narratorAudioRef.current.pause();
+      narratorAudioRef.current.onended = null;
+      narratorAudioRef.current = null;
     }
     if ('speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
 
-    if (isPlaying && currentChapter) {
-      if (currentChapter.generatedAudio) {
-        const audioUrl = pcmToWavUrl(currentChapter.generatedAudio);
-        const audio = new Audio(audioUrl);
-        audio.volume = isMuted ? 0 : 1.0;
-        narratorAudioRef.current = audio;
+    const chapterTurns = activeChapter?.dialogueTurns || [];
+    const usingTurns = activeHasTurns && chapterTurns.length > 0;
+    const safeTurnIdx = Math.min(currentTurnIndex, Math.max(0, chapterTurns.length - 1));
+    const currentTurn = usingTurns ? chapterTurns[safeTurnIdx] : undefined;
 
-        audio.onloadedmetadata = () => {
-          duration = (audio.duration || 6) * 1000 + 400;
-        };
+    const activeText = currentTurn ? currentTurn.text : activeChapter?.text || '';
+    const activeAudioBase64 = currentTurn ? currentTurn.generatedAudio : activeChapter?.generatedAudio;
 
-        audio.onended = () => {
-          if (currentChapterIndex < chapters.length - 1) {
-            setTimeout(() => setCurrentChapterIndex((prev) => prev + 1), 1000);
-          } else {
-            setIsPlaying(false);
-            if (bgMusicAudioRef.current) bgMusicAudioRef.current.pause();
+    const advanceNext = () => {
+      if (cancelled) return;
+      if (usingTurns && safeTurnIdx < chapterTurns.length - 1) {
+        advanceTimer = window.setTimeout(() => {
+          if (!cancelled) setCurrentTurnIndex((t) => t + 1);
+        }, 320);
+      } else if (currentChapterIndex < liveChapters.length - 1) {
+        advanceTimer = window.setTimeout(() => {
+          if (!cancelled) {
+            setCurrentTurnIndex(0);
+            setCurrentChapterIndex((prev) => prev + 1);
           }
-        };
-
-        audio.play().catch((err) => {
-          console.warn('Audio play was interrupted:', err);
-        });
+        }, 700);
       } else {
-        // Fallback Web Speech
-        if ('speechSynthesis' in window) {
-          const utterance = new SpeechSynthesisUtterance(currentChapter.text);
-          utterance.lang = 'pt-BR';
-          utterance.onend = () => {
-            if (currentChapterIndex < chapters.length - 1) {
-              setTimeout(() => setCurrentChapterIndex((prev) => prev + 1), 1000);
-            } else {
-              setIsPlaying(false);
-            }
+        setIsPlaying(false);
+        if (liveMusicBedRef.current) liveMusicBedRef.current.setGain(0, 0.3);
+      }
+    };
+
+    if (isPlaying && activeChapter) {
+      ensureLiveMusicBed();
+
+      if (activeAudioBase64) {
+        try {
+          const audioUrl = pcmToWavUrl(activeAudioBase64);
+          const audio = new Audio(audioUrl);
+          audio.volume = isMuted ? 0 : 1.0;
+          narratorAudioRef.current = audio;
+
+          audio.onloadedmetadata = () => {
+            itemDuration = Math.max(1200, (audio.duration || 4) * 1000 + 250);
           };
+
+          audio.onended = advanceNext;
+          audio.onerror = () => {
+            console.warn('Erro ao reproduzir áudio da fala, avançando...');
+            advanceTimer = window.setTimeout(advanceNext, 1000);
+          };
+
+          audio.play().catch((err) => {
+            console.warn('Audio play was interrupted:', err);
+          });
+        } catch (err) {
+          console.warn('Falha ao preparar áudio WAV:', err);
+          advanceTimer = window.setTimeout(advanceNext, 2000);
+        }
+      } else if (activeText) {
+        itemDuration = Math.max(3200, activeText.split(' ').length * 360);
+        if ('speechSynthesis' in window) {
+          const utterance = new SpeechSynthesisUtterance(activeText);
+          utterance.lang = 'pt-BR';
+          utterance.onend = advanceNext;
           window.speechSynthesis.speak(utterance);
+        } else {
+          advanceTimer = window.setTimeout(advanceNext, itemDuration);
         }
       }
-
-      if (bgMusicAudioRef.current && bgMusicAudioRef.current.paused) {
-        bgMusicAudioRef.current.play().catch(() => {});
-      }
-    } else {
-      if (narratorAudioRef.current) narratorAudioRef.current.pause();
     }
 
+    const activeSpeakerInfo: ActiveSpeakerInfo | undefined = currentTurn
+      ? {
+          speakerType: currentTurn.speakerType,
+          avatarId: currentTurn.avatarId,
+          speakerName: currentTurn.speakerName,
+          emotion: currentTurn.emotion,
+        }
+      : undefined;
+
+    // Filter cast visible in this scene so only relevant avatars appear
+    const scenePresentIds = activeChapter?.presentAvatarIds;
+    const visibleCast =
+      usingTurns && preloadedCastAvatars.current.length > 0
+        ? scenePresentIds && scenePresentIds.length > 0
+          ? preloadedCastAvatars.current.filter((m) => scenePresentIds.includes(m.id))
+          : preloadedCastAvatars.current
+        : undefined;
+
+    const liveParadePlans = buildStoryParadePlans(liveChapters, latestStoryRef.current.theme || '');
+    const liveParadeKey = usingTurns
+      ? `${currentChapterIndex}:${safeTurnIdx}`
+      : `${currentChapterIndex}:legacy`;
+    const liveParadePlan = liveParadePlans.get(liveParadeKey);
+
     const renderLoop = () => {
-      const elapsed = Date.now() - sceneStartTime;
-      const progress = Math.min(1.0, elapsed / duration);
+      if (cancelled) return;
+      const elapsed = Date.now() - itemStartTime;
+      const turnProg = Math.min(1.0, elapsed / itemDuration);
+      const sceneProg = usingTurns
+        ? Math.min(1.0, (safeTurnIdx + turnProg) / Math.max(1, chapterTurns.length))
+        : turnProg;
+
       const imgToDraw =
         preloadedChapterImages.current.get(currentChapterIndex) ||
         preloadedChapterImages.current.values().next().value;
 
       const currentLivingLayers = preloadedLivingLayers.current.get(currentChapterIndex) || [];
-      const titleAnim =
-        currentChapter?.livingScene?.titleAnimation ||
-        (motionMode === 'premium' ? 'cineasta_kids_gold_pop' : 'none');
+      const titleAnim = resolveTitleAnimation(activeChapter);
 
       if (imgToDraw && ctx) {
         renderMotionSceneFrame({
           ctx,
           canvas,
           img: imgToDraw,
-          progress: isPlaying ? progress : 0.5,
+          progress: isPlaying ? sceneProg : 0.5,
+          turnProgress: isPlaying ? turnProg : 0.5,
           elapsedMs: elapsed,
           preset: motionPreset,
           mode: motionMode,
           sceneIndex: currentChapterIndex,
-          chapterTitle: currentChapter ? currentChapter.title : 'Capítulo',
-          chapterText: currentChapter ? currentChapter.text : '',
+          chapterTitle: activeChapter ? activeChapter.title : 'Capítulo',
+          chapterText: activeText,
           avatarImages: preloadedAvatarImages.current,
+          castAvatars: visibleCast && visibleCast.length > 0 ? visibleCast : preloadedCastAvatars.current,
+          activeSpeaker: activeSpeakerInfo,
           livingLayers: currentLivingLayers,
           titleAnimation: titleAnim,
           particleSystem: particleSystemRef.current,
           aspectRatio,
           subtitleStyle,
+          paradeEnabled,
+          paradeTurnPlan: liveParadePlan,
         });
       }
 
@@ -487,197 +766,510 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
     liveAnimRef.current = requestAnimationFrame(renderLoop);
 
     return () => {
+      cancelled = true;
+      if (advanceTimer) clearTimeout(advanceTimer);
       if (liveAnimRef.current) cancelAnimationFrame(liveAnimRef.current);
     };
-  }, [mode, currentChapterIndex, isPlaying, motionPreset, motionMode, aspectRatio, subtitleStyle]);
+  }, [mode, currentChapterIndex, currentTurnIndex, isPlaying, motionPreset, motionMode, aspectRatio, subtitleStyle, paradeEnabled, isPaidPlan, removeAppBrand, hasDialogueTurns]);
 
-  // Pure Client-Side Video Exporter using MediaRecorder + Web Audio API
+  // Production-grade Client-Side Video Exporter with locked audio/video clock sync.
+  // Guarantees: zero silent-gap collapse, zero stale closures, zero clipped start/end syllables,
+  // pre-decoded buffers before recording starts, and matched container/extension.
   const exportMotionVideo = async () => {
+    setExportErrorMessage(null);
     setRecordStatus('preparing');
+    setRecordStatusText('Verificando e gerando todas as vozes dos personagens...');
     setRecordProgress(0);
-    setRecordedVideoUrl(null);
+
+    if (recordedVideoUrlRef.current) {
+      URL.revokeObjectURL(recordedVideoUrlRef.current);
+      setRecordedVideoUrl(null);
+    }
     setMode('record');
 
-    // 1. Ensure voices ready
-    await ensureAllVoicesGenerated();
-
-    setRecordStatus('recording');
-
-    const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
-    const audioCtx = new AudioContextClass();
-    if (audioCtx.state === 'suspended') {
-      try {
-        await audioCtx.resume();
-      } catch (e) {}
-    }
-
-    const canvas = exportCanvasRef.current;
-    if (!canvas) {
+    // 1. Ensure ALL voices are ready and read the returned fresh chapters (never stale closure)
+    const prep = await ensureAllVoicesGenerated();
+    if (!prep.ok) {
+      const sampleNames = prep.failedTurns
+        .slice(0, 4)
+        .map((f) => `Cena ${f.sceneIndex + 1} (${f.speakerName})`)
+        .join(', ');
+      setExportErrorMessage(
+        `Não foi possível gerar ${prep.failedTurns.length} fala(s) antes de exportar: ${sampleNames}. ` +
+          `As vozes já concluídas foram salvas — clique em "Tentar novamente" para completar e exportar sem trechos mudos.`
+      );
       setRecordStatus('error');
       return;
     }
 
-    const isPortrait = aspectRatio === '9:16';
-    canvas.width = isPortrait ? 720 : 1280;
-    canvas.height = isPortrait ? 1280 : 720;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) {
+    const exportChapters = prep.chapters;
+    if (!exportChapters.length) {
+      setExportErrorMessage('Esta história não possui cenas para exportar.');
       setRecordStatus('error');
       return;
     }
 
-    const exportParticles = new MotionParticleSystem(motionPreset, canvas.width, canvas.height);
+    // 2. Prepare AudioContext & Canvas
+    let audioCtx: AudioContext | null = null;
+    let stopKeepAlive: (() => void) | null = null;
+    let musicBed: AmbientMusicBed | null = null;
 
-    // Audio mixing destination
-    const recordingDest = audioCtx.createMediaStreamDestination();
+    const cleanupAudioResources = () => {
+      if (musicBed) {
+        musicBed.stop();
+        musicBed = null;
+      }
+      if (stopKeepAlive) {
+        stopKeepAlive();
+        stopKeepAlive = null;
+      }
+      if (audioCtx && audioCtx.state !== 'closed') {
+        audioCtx.close().catch(() => {});
+      }
+    };
 
-    // Background music track
-    let bgMusicSource: AudioBufferSourceNode | null = null;
     try {
-      const musicRes = await fetch(CINEMA_MUSIC_URL);
-      const musicArr = await musicRes.arrayBuffer();
-      const musicBuffer = await audioCtx.decodeAudioData(musicArr);
-      bgMusicSource = audioCtx.createBufferSource();
-      bgMusicSource.buffer = musicBuffer;
-      bgMusicSource.loop = true;
-      const bgGain = audioCtx.createGain();
-      bgGain.gain.value = 0.12;
-      bgMusicSource.connect(bgGain);
-      bgGain.connect(recordingDest);
-      bgGain.connect(audioCtx.destination);
-      bgMusicSource.start(0);
-    } catch (e) {
-      console.warn('Could not load BGM for export, continuing with voice narration only:', e);
-    }
-
-    // Capture Canvas stream
-    const canvasStream = (canvas as any).captureStream ? (canvas as any).captureStream(30) : null;
-    if (!canvasStream) {
-      alert('Seu navegador não suporta exportação direta de vídeo via Canvas.captureStream.');
-      setRecordStatus('error');
-      return;
-    }
-
-    const combinedTracks = [...canvasStream.getVideoTracks(), ...recordingDest.stream.getAudioTracks()];
-    const combinedStream = new MediaStream(combinedTracks);
-    const mimeType = getPreferredVideoMimeType();
-
-    const recordedChunks: Blob[] = [];
-    const mediaRecorder = new MediaRecorder(combinedStream, {
-      mimeType: mimeType || undefined,
-      videoBitsPerSecond: 3500000, // 3.5 Mbps
-    });
-
-    mediaRecorder.ondataavailable = (event) => {
-      if (event.data && event.data.size > 0) {
-        recordedChunks.push(event.data);
-      }
-    };
-
-    mediaRecorder.onstop = () => {
-      const finalBlob = new Blob(recordedChunks, { type: mimeType || 'video/webm' });
-      const url = URL.createObjectURL(finalBlob);
-      setRecordedVideoUrl(url);
-      setRecordStatus('finished');
-      if (bgMusicSource) {
-        try {
-          bgMusicSource.stop();
-        } catch (e) {}
-      }
-      audioCtx.close();
-    };
-
-    mediaRecorder.start();
-
-    // Render Scene by Scene
-    for (let i = 0; i < chapters.length; i++) {
-      setRecordProgress(Math.round((i / chapters.length) * 100));
-      const chap = chapters[i];
-
-      // Preload scene image
-      let sceneImg = preloadedChapterImages.current.get(i);
-      if (!sceneImg) {
-        sceneImg = await preloadImageSafe(chap.generatedImage);
-        preloadedChapterImages.current.set(i, sceneImg);
+      const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
+      audioCtx = new AudioContextClass();
+      if (audioCtx.state === 'suspended') {
+        await audioCtx.resume();
       }
 
-      // Voice Audio Node
-      let sceneDuration = 6500;
-      let speechSource: AudioBufferSourceNode | null = null;
+      const canvas = exportCanvasRef.current;
+      if (!canvas) {
+        throw new Error('Área de renderização do vídeo não encontrada.');
+      }
 
-      if (chap.generatedAudio) {
-        try {
+      const isPortrait = aspectRatio === '9:16';
+      canvas.width = isPortrait ? 720 : 1280;
+      canvas.height = isPortrait ? 1280 : 720;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('Não foi possível inicializar o renderizador 2D.');
+      }
+
+      // 3. Preload ALL scene images, living layers & pre-decode ALL AudioBuffers BEFORE recording starts
+      setRecordStatusText('Preparando imagens e decodificando áudios em alta qualidade...');
+      const sceneImages: HTMLImageElement[] = [];
+      const decodedTurnBuffers: Map<string, AudioBuffer> = new Map();
+      const decodedChapterBuffers: Map<number, AudioBuffer> = new Map();
+
+      for (let i = 0; i < exportChapters.length; i++) {
+        const chap = exportChapters[i];
+
+        let sceneImg = preloadedChapterImages.current.get(i);
+        if (!sceneImg) {
+          sceneImg = await preloadImageSafe(chap.generatedImage);
+          preloadedChapterImages.current.set(i, sceneImg);
+        }
+        sceneImages.push(sceneImg);
+
+        const turns = chap.dialogueTurns || [];
+        if (turns.length > 0) {
+          for (let tIdx = 0; tIdx < turns.length; tIdx++) {
+            const turn = turns[tIdx];
+            if (!turn.generatedAudio) {
+              throw new Error(`Fala sem áudio na Cena ${i + 1} (${turn.speakerName}). Tente exportar novamente.`);
+            }
+            const audioBuffer = decodeBase64PCMToAudioBuffer(audioCtx, turn.generatedAudio);
+            decodedTurnBuffers.set(`${i}:${tIdx}`, audioBuffer);
+          }
+        } else if (chap.generatedAudio) {
           const audioBuffer = decodeBase64PCMToAudioBuffer(audioCtx, chap.generatedAudio);
-          sceneDuration = audioBuffer.duration * 1000 + 600;
-          speechSource = audioCtx.createBufferSource();
+          decodedChapterBuffers.set(i, audioBuffer);
+        }
+      }
+
+      // Count total segments for smooth progress calculation
+      const totalSegments = exportChapters.reduce((sum, ch) => {
+        const count = ch.dialogueTurns?.length || 0;
+        return sum + (count > 0 ? count : 1);
+      }, 0);
+      let completedSegments = 0;
+
+      // 4. Setup Audio Graph (recordingDest ALWAYS unmuted & continuous!)
+      const recordingDest = audioCtx.createMediaStreamDestination();
+      const monitorGain = audioCtx.createGain();
+      monitorGain.gain.value = isMuted ? 0 : 1;
+      monitorGain.connect(audioCtx.destination);
+
+      // Keepalive digital silence ensures MediaRecorder NEVER collapses pauses or shifts audio!
+      stopKeepAlive = attachSilentKeepAlive(audioCtx, recordingDest);
+
+      // Gentle local synthesized ambient music bed (zero 404, zero copyright risk)
+      const bgMix = audioCtx.createGain();
+      bgMix.gain.value = 1;
+      bgMix.connect(recordingDest);
+      bgMix.connect(monitorGain);
+      musicBed = startGentleAmbientMusicBed(audioCtx, bgMix, 0.032);
+
+      // 5. Capture Canvas Stream & Configure MediaRecorder
+      const canvasStream = (canvas as any).captureStream ? (canvas as any).captureStream(30) : null;
+      if (!canvasStream) {
+        throw new Error('Seu navegador não suporta exportação direta de vídeo via Canvas.');
+      }
+
+      const combinedTracks = [...canvasStream.getVideoTracks(), ...recordingDest.stream.getAudioTracks()];
+      const combinedStream = new MediaStream(combinedTracks);
+      const mimeType = getPreferredVideoMimeType();
+      setRecordedMimeType(mimeType);
+
+      const recordedChunks: Blob[] = [];
+      let recorderOptions: MediaRecorderOptions = {
+        mimeType: mimeType || undefined,
+        videoBitsPerSecond: 3500000,
+        audioBitsPerSecond: 128000,
+      };
+      let mediaRecorder: MediaRecorder;
+      try {
+        mediaRecorder = new MediaRecorder(combinedStream, recorderOptions);
+      } catch {
+        mediaRecorder = new MediaRecorder(combinedStream, mimeType ? { mimeType } : undefined);
+      }
+
+      const stopPromise = new Promise<void>((resolve, reject) => {
+        mediaRecorder.ondataavailable = (event) => {
+          if (event.data && event.data.size > 0) {
+            recordedChunks.push(event.data);
+          }
+        };
+        mediaRecorder.onerror = (ev: any) => {
+          reject(ev?.error || new Error('Erro interno no gravador de vídeo do navegador.'));
+        };
+        mediaRecorder.onstop = () => resolve();
+      });
+
+      const exportParticles = new MotionParticleSystem(motionPreset, canvas.width, canvas.height);
+      const exportParadePlans = buildStoryParadePlans(exportChapters, prep.story.theme || '');
+
+      // Draw very first frame before starting recorder so frame 0 is never black
+      const firstChap = exportChapters[0];
+      const firstTurn = firstChap.dialogueTurns?.[0];
+      const firstParadePlan = exportParadePlans.get(firstTurn ? '0:0' : '0:legacy');
+      const firstCast =
+        firstTurn && preloadedCastAvatars.current.length > 0
+          ? firstChap.presentAvatarIds && firstChap.presentAvatarIds.length > 0
+            ? preloadedCastAvatars.current.filter((m) => firstChap.presentAvatarIds!.includes(m.id))
+            : preloadedCastAvatars.current
+          : undefined;
+      renderMotionSceneFrame({
+        ctx,
+        canvas,
+        img: sceneImages[0],
+        progress: 0,
+        turnProgress: 0,
+        elapsedMs: 0,
+        preset: motionPreset,
+        mode: motionMode,
+        sceneIndex: 0,
+        chapterTitle: firstChap.title,
+        chapterText: firstTurn ? firstTurn.text : firstChap.text,
+        avatarImages: preloadedAvatarImages.current,
+        castAvatars: firstCast && firstCast.length > 0 ? firstCast : preloadedCastAvatars.current,
+        activeSpeaker: firstTurn
+          ? {
+              speakerType: firstTurn.speakerType,
+              avatarId: firstTurn.avatarId,
+              speakerName: firstTurn.speakerName,
+              emotion: firstTurn.emotion,
+            }
+          : undefined,
+        livingLayers: preloadedLivingLayers.current.get(0) || [],
+        titleAnimation: resolveTitleAnimation(firstChap),
+        particleSystem: exportParticles,
+        aspectRatio,
+        subtitleStyle,
+        paradeEnabled,
+        paradeTurnPlan: firstParadePlan,
+      });
+
+      setRecordStatus('recording');
+      setRecordStatusText('Gravando cenas com áudio perfeitamente sincronizado...');
+
+      // Start chunked recording (flushes every 1s so long 5-avatar videos never drop tail chunks)
+      mediaRecorder.start(1000);
+
+      // Warmup (~220ms) so both video and Opus encoders initialize cleanly BEFORE syllable #1
+      const waitFrames = (durationSec: number, drawFrame: (elapsedSec: number) => void) =>
+        new Promise<void>((resolve) => {
+          const startCtxTime = audioCtx!.currentTime;
+          const step = () => {
+            const elapsedSec = Math.max(0, audioCtx!.currentTime - startCtxTime);
+            drawFrame(elapsedSec);
+            if (elapsedSec >= durationSec) {
+              resolve();
+              return;
+            }
+            window.setTimeout(step, 33);
+          };
+          step();
+        });
+
+      await waitFrames(0.22, (elapsedSec) => {
+        renderMotionSceneFrame({
+          ctx,
+          canvas,
+          img: sceneImages[0],
+          progress: 0,
+          turnProgress: 0,
+          elapsedMs: elapsedSec * 1000,
+          preset: motionPreset,
+          mode: motionMode,
+          sceneIndex: 0,
+          chapterTitle: firstChap.title,
+          chapterText: firstTurn ? firstTurn.text : firstChap.text,
+          avatarImages: preloadedAvatarImages.current,
+          castAvatars: firstCast && firstCast.length > 0 ? firstCast : preloadedCastAvatars.current,
+          activeSpeaker: firstTurn
+            ? {
+                speakerType: firstTurn.speakerType,
+                avatarId: firstTurn.avatarId,
+                speakerName: firstTurn.speakerName,
+                emotion: firstTurn.emotion,
+              }
+            : undefined,
+          livingLayers: preloadedLivingLayers.current.get(0) || [],
+          titleAnimation: resolveTitleAnimation(firstChap),
+          particleSystem: exportParticles,
+          aspectRatio,
+          subtitleStyle,
+          paradeEnabled,
+          paradeTurnPlan: firstParadePlan,
+        });
+      });
+
+      // Helper to play a pre-decoded AudioBuffer synchronized strictly to audioCtx.currentTime
+      const playSegmentAndRender = async (
+        audioBuffer: AudioBuffer | undefined,
+        fallbackDurationSec: number,
+        drawAtElapsed: (elapsedSec: number, totalSec: number) => void
+      ) => {
+        const startOffsetSec = 0.03; // tiny lookahead prevents clipped initial consonant
+        const tailPadSec = 0.34; // natural breathing room after speech finishes
+        const totalSec = audioBuffer
+          ? Math.max(1.2, startOffsetSec + audioBuffer.duration + tailPadSec)
+          : fallbackDurationSec;
+
+        let speechEnded = !audioBuffer;
+        let speechSource: AudioBufferSourceNode | null = null;
+        const turnStartCtxTime = audioCtx!.currentTime;
+
+        if (audioBuffer) {
+          speechSource = audioCtx!.createBufferSource();
           speechSource.buffer = audioBuffer;
           speechSource.connect(recordingDest);
-          speechSource.connect(audioCtx.destination);
-          speechSource.start(0);
-        } catch (e) {
-          console.warn('Erro ao decodificar áudio da cena:', e);
-          sceneDuration = Math.max(5000, chap.text.split(' ').length * 300);
+          speechSource.connect(monitorGain);
+          speechSource.onended = () => {
+            speechEnded = true;
+          };
+          speechSource.start(turnStartCtxTime + startOffsetSec);
         }
-      } else {
-        sceneDuration = Math.max(5000, chap.text.split(' ').length * 300);
-      }
 
-      const chapLivingLayers = preloadedLivingLayers.current.get(i) || [];
-      const chapTitleAnim =
-        chap.livingScene?.titleAnimation ||
-        (motionMode === 'premium' ? 'cineasta_kids_gold_pop' : 'none');
+        await new Promise<void>((resolve) => {
+          const tick = () => {
+            const elapsedSec = Math.max(0, audioCtx!.currentTime - turnStartCtxTime);
+            drawAtElapsed(Math.min(elapsedSec, totalSec), totalSec);
 
-      // Render frames for this scene duration
-      await new Promise<void>((resolve) => {
-        const startTime = Date.now();
-        const frameInterval = 1000 / 30; // 30fps
+            // Wait until BOTH scheduled time has passed AND the audio node actually finished
+            if (elapsedSec >= totalSec && (speechEnded || elapsedSec >= totalSec + 0.5)) {
+              resolve();
+              return;
+            }
+            window.setTimeout(tick, 33);
+          };
+          tick();
+        });
 
-        const intervalId = setInterval(() => {
-          const elapsed = Date.now() - startTime;
-          const progress = Math.min(1.0, elapsed / sceneDuration);
+        // Only disconnect after playback has genuinely completed (never cut words off!)
+        if (speechSource) {
+          try {
+            speechSource.disconnect();
+          } catch {
+            // ignore
+          }
+        }
+      };
 
-          renderMotionSceneFrame({
-            ctx,
-            canvas,
-            img: sceneImg!,
-            progress,
-            elapsedMs: elapsed,
-            preset: motionPreset,
-            mode: motionMode,
-            sceneIndex: i,
-            chapterTitle: chap.title,
-            chapterText: chap.text,
-            avatarImages: preloadedAvatarImages.current,
-            livingLayers: chapLivingLayers,
-            titleAnimation: chapTitleAnim,
-            particleSystem: exportParticles,
-            aspectRatio,
-            subtitleStyle,
+      // 6. Render Scene by Scene & Turn by Turn (locked to audioCtx.currentTime)
+      for (let i = 0; i < exportChapters.length; i++) {
+        const chap = exportChapters[i];
+        const sceneImg = sceneImages[i];
+        const chapLivingLayers = preloadedLivingLayers.current.get(i) || [];
+        const chapTitleAnim = resolveTitleAnimation(chap);
+
+        const chapterTurns = chap.dialogueTurns || [];
+        const usingTurns = chapterTurns.length > 0;
+        const visibleCast =
+          usingTurns && preloadedCastAvatars.current.length > 0
+            ? chap.presentAvatarIds && chap.presentAvatarIds.length > 0
+              ? preloadedCastAvatars.current.filter((m) => chap.presentAvatarIds!.includes(m.id))
+              : preloadedCastAvatars.current
+            : undefined;
+
+        if (usingTurns) {
+          let chapterElapsedMs = 0;
+          for (let tIdx = 0; tIdx < chapterTurns.length; tIdx++) {
+            const turn = chapterTurns[tIdx];
+            const audioBuffer = decodedTurnBuffers.get(`${i}:${tIdx}`);
+            const fallbackSec = Math.max(2.5, turn.text.split(' ').length * 0.34);
+            const activeSpeakerInfo: ActiveSpeakerInfo = {
+              speakerType: turn.speakerType,
+              avatarId: turn.avatarId,
+              speakerName: turn.speakerName,
+              emotion: turn.emotion,
+            };
+
+            const turnParadePlan = exportParadePlans.get(`${i}:${tIdx}`);
+            setRecordStatusText(`Gravando Cena ${i + 1}/${exportChapters.length} — ${turn.speakerName}...`);
+
+            let lastElapsedSec = 0;
+            await playSegmentAndRender(audioBuffer, fallbackSec, (elapsedSec, totalSec) => {
+              lastElapsedSec = elapsedSec;
+              const turnProg = Math.min(1.0, elapsedSec / Math.max(0.01, totalSec));
+              const sceneProg = Math.min(1.0, (tIdx + turnProg) / Math.max(1, chapterTurns.length));
+
+              renderMotionSceneFrame({
+                ctx,
+                canvas,
+                img: sceneImg,
+                progress: sceneProg,
+                turnProgress: turnProg,
+                elapsedMs: chapterElapsedMs + elapsedSec * 1000,
+                preset: motionPreset,
+                mode: motionMode,
+                sceneIndex: i,
+                chapterTitle: chap.title,
+                chapterText: turn.text,
+                avatarImages: preloadedAvatarImages.current,
+                castAvatars: visibleCast && visibleCast.length > 0 ? visibleCast : preloadedCastAvatars.current,
+                activeSpeaker: activeSpeakerInfo,
+                livingLayers: chapLivingLayers,
+                titleAnimation: chapTitleAnim,
+                particleSystem: exportParticles,
+                aspectRatio,
+                subtitleStyle,
+                paradeEnabled,
+                paradeTurnPlan: turnParadePlan,
+              });
+            });
+
+            chapterElapsedMs += lastElapsedSec * 1000;
+            completedSegments++;
+            setRecordProgress(Math.min(99, Math.round((completedSegments / Math.max(1, totalSegments)) * 100)));
+          }
+        } else {
+          // Legacy single-narration chapter
+          const audioBuffer = decodedChapterBuffers.get(i);
+          const fallbackSec = Math.max(5.0, chap.text.split(' ').length * 0.32);
+          const legacyParadePlan = exportParadePlans.get(`${i}:legacy`);
+          setRecordStatusText(`Gravando Cena ${i + 1}/${exportChapters.length}...`);
+
+          await playSegmentAndRender(audioBuffer, fallbackSec, (elapsedSec, totalSec) => {
+            const progress = Math.min(1.0, elapsedSec / Math.max(0.01, totalSec));
+            renderMotionSceneFrame({
+              ctx,
+              canvas,
+              img: sceneImg,
+              progress,
+              elapsedMs: elapsedSec * 1000,
+              preset: motionPreset,
+              mode: motionMode,
+              sceneIndex: i,
+              chapterTitle: chap.title,
+              chapterText: chap.text,
+              avatarImages: preloadedAvatarImages.current,
+              livingLayers: chapLivingLayers,
+              titleAnimation: chapTitleAnim,
+              particleSystem: exportParticles,
+              aspectRatio,
+              subtitleStyle,
+              paradeEnabled,
+              paradeTurnPlan: legacyParadePlan,
+            });
           });
 
-          if (progress >= 1.0) {
-            clearInterval(intervalId);
-            if (speechSource) {
-              try {
-                speechSource.stop();
-              } catch (e) {}
-            }
-            resolve();
-          }
-        }, frameInterval);
-      });
-    }
+          completedSegments++;
+          setRecordProgress(Math.min(99, Math.round((completedSegments / Math.max(1, totalSegments)) * 100)));
+        }
+      }
 
-    setRecordProgress(100);
-    mediaRecorder.stop();
+      // 7. Smooth tail fade-out (~450ms) so the very last syllable & frame never truncate
+      musicBed.setGain(0, 0.4);
+      const lastChap = exportChapters[exportChapters.length - 1];
+      const lastImg = sceneImages[sceneImages.length - 1];
+      const lastTurnIdx = lastChap.dialogueTurns ? lastChap.dialogueTurns.length - 1 : -1;
+      const lastTurn = lastTurnIdx >= 0 ? lastChap.dialogueTurns![lastTurnIdx] : undefined;
+      const lastParadePlan = exportParadePlans.get(
+        lastTurnIdx >= 0 ? `${exportChapters.length - 1}:${lastTurnIdx}` : `${exportChapters.length - 1}:legacy`
+      );
+      await waitFrames(0.45, () => {
+        renderMotionSceneFrame({
+          ctx,
+          canvas,
+          img: lastImg,
+          progress: 1.0,
+          turnProgress: 1.0,
+          elapsedMs: 0,
+          preset: motionPreset,
+          mode: motionMode,
+          sceneIndex: exportChapters.length - 1,
+          chapterTitle: lastChap.title,
+          chapterText: lastTurn ? lastTurn.text : lastChap.text,
+          avatarImages: preloadedAvatarImages.current,
+          castAvatars: preloadedCastAvatars.current,
+          activeSpeaker: lastTurn
+            ? {
+                speakerType: lastTurn.speakerType,
+                avatarId: lastTurn.avatarId,
+                speakerName: lastTurn.speakerName,
+                emotion: lastTurn.emotion,
+              }
+            : undefined,
+          livingLayers: preloadedLivingLayers.current.get(exportChapters.length - 1) || [],
+          titleAnimation: resolveTitleAnimation(lastChap),
+          particleSystem: exportParticles,
+          aspectRatio,
+          subtitleStyle,
+          paradeEnabled,
+          paradeTurnPlan: lastParadePlan,
+        });
+      });
+
+      if (mediaRecorder.state !== 'inactive') {
+        mediaRecorder.stop();
+      }
+      await stopPromise;
+
+      const finalMime = mediaRecorder.mimeType || mimeType || 'video/webm';
+      setRecordedMimeType(finalMime);
+      const finalBlob = new Blob(recordedChunks, { type: finalMime });
+      if (finalBlob.size === 0) {
+        throw new Error('O arquivo de vídeo gerado ficou vazio. Tente novamente em uma aba visível.');
+      }
+
+      const url = URL.createObjectURL(finalBlob);
+      setRecordedVideoUrl(url);
+      setRecordProgress(100);
+      setRecordStatus('finished');
+      setRecordStatusText('Vídeo pronto com áudio sincronizado!');
+    } catch (err: any) {
+      console.error('Erro ao exportar vídeo:', err);
+      setExportErrorMessage(
+        err?.message || 'Não foi possível concluir a exportação do vídeo. Tente novamente com a janela visível.'
+      );
+      setRecordStatus('error');
+    } finally {
+      cleanupAudioResources();
+    }
   };
 
   const handleDownloadVideo = () => {
     if (!recordedVideoUrl) return;
+    const ext = getFileExtensionForMimeType(recordedMimeType);
     const a = document.createElement('a');
     a.href = recordedVideoUrl;
     const cleanTitle = story.title.replace(/[^a-zA-Z0-9_-]/g, '_');
-    a.download = `HistoriaViva_${cleanTitle}.webm`;
+    a.download = `HistoriaViva_${cleanTitle}.${ext}`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -883,6 +1475,90 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
               </div>
             </div>
 
+            {/* 3B. DESFILE SURPRESA DOS PERSONAGENS FALANTES */}
+            <div className="w-full max-w-2xl px-4 bg-gray-800/50 border-4 border-black rounded-3xl p-4 shadow-inner">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="text-left">
+                  <h4 className="font-heading text-base text-cartoon-yellow flex items-center gap-2">
+                    🎪 Desfile Surpresa dos Personagens
+                  </h4>
+                  <p className="text-[11px] text-gray-300 mt-0.5 leading-snug">
+                    Cada personagem atravessa o rodapé com microfone em veículos surpresa (skate, nave, foguete, tartaruga, balão, tapete voador e mais) sincronizados à própria fala!
+                  </p>
+                </div>
+                <div className="flex gap-2 shrink-0">
+                  <button
+                    onClick={() => setParadeEnabled(true)}
+                    className={`px-3.5 py-2 rounded-xl border-3 font-heading text-xs transition-all cursor-pointer ${
+                      paradeEnabled
+                        ? 'bg-cartoon-green text-black border-black scale-105 shadow-doodle'
+                        : 'bg-gray-700/50 text-gray-200 border-transparent hover:border-gray-500'
+                    }`}
+                  >
+                    ✓ Ativado
+                  </button>
+                  <button
+                    onClick={() => setParadeEnabled(false)}
+                    className={`px-3.5 py-2 rounded-xl border-3 font-heading text-xs transition-all cursor-pointer ${
+                      !paradeEnabled
+                        ? 'bg-cartoon-orange text-white border-black scale-105 shadow-doodle'
+                        : 'bg-gray-700/50 text-gray-200 border-transparent hover:border-gray-500'
+                    }`}
+                  >
+                    Clássico
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* 3C. MARCA CINEASTA KIDS (EXCLUSIVO PLANO PAGO) */}
+            <div className="w-full max-w-2xl px-4 bg-gray-800/50 border-4 border-black rounded-3xl p-4 shadow-inner">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="text-left">
+                  <h4 className="font-heading text-base text-cartoon-yellow flex items-center gap-2">
+                    ✨ Nome "Cineasta Kids" na Tela
+                    {!isPaidPlan && (
+                      <span className="text-[10px] bg-cartoon-pink text-white px-2 py-0.5 rounded-full border-2 border-black">
+                        Plano Pro
+                      </span>
+                    )}
+                  </h4>
+                  <p className="text-[11px] text-gray-300 mt-0.5 leading-snug">
+                    {isPaidPlan
+                      ? 'Como assinante, você pode remover a marca Cineasta Kids da reprodução e do vídeo exportado.'
+                      : 'Disponível para remover a marca da tela e do vídeo exportado nos planos pagos.'}
+                  </p>
+                </div>
+                <div className="flex gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={!isPaidPlan}
+                    onClick={() => isPaidPlan && setRemoveAppBrand(true)}
+                    className={`px-3.5 py-2 rounded-xl border-3 font-heading text-xs transition-all ${
+                      !isPaidPlan
+                        ? 'bg-gray-700/40 text-gray-400 border-gray-600 cursor-not-allowed opacity-75'
+                        : removeAppBrand
+                        ? 'bg-cartoon-green text-black border-black scale-105 shadow-doodle cursor-pointer'
+                        : 'bg-gray-700/50 text-gray-200 border-transparent hover:border-gray-500 cursor-pointer'
+                    }`}
+                  >
+                    {isPaidPlan ? '✓ Sem Marca' : '🔒 Sem Marca'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRemoveAppBrand(false)}
+                    className={`px-3.5 py-2 rounded-xl border-3 font-heading text-xs transition-all cursor-pointer ${
+                      !isPaidPlan || !removeAppBrand
+                        ? 'bg-cartoon-yellow text-black border-black scale-105 shadow-doodle'
+                        : 'bg-gray-700/50 text-gray-200 border-transparent hover:border-gray-500'
+                    }`}
+                  >
+                    Mostrar Logo
+                  </button>
+                </div>
+              </div>
+            </div>
+
             {/* 4. VOZ DO DUBLADOR & FORMATO DA TELA */}
             <div className="w-full max-w-2xl px-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
               {/* Voz do Dublador */}
@@ -1043,11 +1719,19 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-cartoon-pink font-heading text-sm">
                   Cena {currentChapterIndex + 1} de {chapters.length}: {currentChapter?.title}
+                  {activeTurn && (
+                    <span className="ml-2 inline-block bg-cartoon-yellow text-black px-2 py-0.5 rounded-full text-[11px] border border-black">
+                      🗣️ {activeTurn.speakerName} ({currentTurnIndex + 1}/{currentTurns.length})
+                    </span>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2">
                   <button
-                    onClick={() => setCurrentChapterIndex((p) => Math.max(0, p - 1))}
+                    onClick={() => {
+                      setCurrentTurnIndex(0);
+                      setCurrentChapterIndex((p) => Math.max(0, p - 1));
+                    }}
                     disabled={currentChapterIndex === 0}
                     className="bg-cartoon-green text-black border-2 border-black font-heading rounded-lg px-3 py-1.5 hover:bg-green-400 disabled:opacity-50 text-xs cursor-pointer"
                   >
@@ -1064,7 +1748,10 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
                   </button>
 
                   <button
-                    onClick={() => setCurrentChapterIndex((p) => Math.min(chapters.length - 1, p + 1))}
+                    onClick={() => {
+                      setCurrentTurnIndex(0);
+                      setCurrentChapterIndex((p) => Math.min(chapters.length - 1, p + 1));
+                    }}
                     disabled={currentChapterIndex === chapters.length - 1}
                     className="bg-cartoon-green text-black border-2 border-black font-heading rounded-lg px-3 py-1.5 hover:bg-green-400 disabled:opacity-50 text-xs cursor-pointer"
                   >
@@ -1098,6 +1785,18 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
         {/* --- 3. EXPORT / RECORDING PROGRESS SCREEN --- */}
         {mode === 'record' && (
           <div id="recording-studio-screen" className="flex flex-col items-center justify-center p-6 gap-5 text-center">
+
+            {recordStatus === 'preparing' && (
+              <div className="my-4 w-full max-w-lg bg-gray-900 border-4 border-black p-6 rounded-3xl shadow-cartoon">
+                <div className="text-5xl mb-3 animate-bounce">🎙️</div>
+                <h3 className="font-heading text-2xl text-cartoon-yellow mb-2">
+                  Preparando Vozes e Áudios
+                </h3>
+                <p className="text-xs text-gray-200 font-sans">
+                  {recordStatusText || voiceLoadingText || 'Verificando todas as falas para garantir sincronia perfeita...'}
+                </p>
+              </div>
+            )}
             
             {recordStatus === 'recording' && (
               <div className="my-4 w-full max-w-lg bg-gray-900 border-4 border-black p-6 rounded-3xl shadow-cartoon relative overflow-hidden">
@@ -1108,10 +1807,10 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
 
                 <div className="text-5xl mb-3 animate-bounce">🎬</div>
                 <h3 className="font-heading text-2xl text-cartoon-orange mb-1">
-                  Gravando o Filme em 1080p!
+                  Gravando seu Filme!
                 </h3>
                 <p className="text-xs text-gray-300 mb-5 font-sans">
-                  Sincronizando movimentos de câmera, partículas mágicas e áudios com custo R$ 0,00!
+                  {recordStatusText || 'Sincronizando movimentos de câmera, partículas e vozes...'}
                 </p>
 
                 {/* Progress bar */}
@@ -1145,7 +1844,7 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
                   História Viva Pronta para Baixar!
                 </h3>
                 <p className="text-sm text-gray-300 max-w-md">
-                  Seu filme foi gravado com animações, efeitos de câmera 3D, partículas e narração sincronizada!
+                  Seu filme foi gravado com todas as vozes verificadas e áudio sincronizado do início ao fim!
                 </p>
 
                 <div className="flex flex-col sm:flex-row gap-3">
@@ -1153,7 +1852,7 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
                     onClick={handleDownloadVideo}
                     className="bg-cartoon-yellow hover:bg-yellow-400 text-black border-4 border-black font-heading text-xl px-8 py-3.5 rounded-2xl shadow-doodle hover:translate-x-0.5 hover:translate-y-0.5 active:translate-y-1 transition-all cursor-pointer"
                   >
-                    📥 Baixar Vídeo (.WEBM)
+                    📥 Baixar Vídeo ({getVideoFormatLabel(recordedMimeType)})
                   </button>
                   <button
                     onClick={() => setMode('selection')}
@@ -1172,14 +1871,23 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
                   Aviso da Exportação
                 </h3>
                 <p className="text-xs text-gray-200 leading-relaxed text-left">
-                  Houve um bloqueio na captura do navegador. Você pode assistir o filme diretamente na tela usando o <strong>"Modo Cinema Interativo"</strong>!
+                  {exportErrorMessage ||
+                    'Houve um problema ao preparar o vídeo. Você pode tentar novamente ou assistir no Modo Cinema Interativo.'}
                 </p>
-                <button
-                  onClick={() => setMode('selection')}
-                  className="bg-cartoon-orange text-white border-2 border-black font-heading px-5 py-2.5 rounded-xl hover:bg-orange-500 cursor-pointer"
-                >
-                  Voltar ao Menu
-                </button>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    onClick={exportMotionVideo}
+                    className="bg-cartoon-green text-black border-2 border-black font-heading px-5 py-2.5 rounded-xl hover:bg-green-400 cursor-pointer"
+                  >
+                    🔄 Tentar novamente
+                  </button>
+                  <button
+                    onClick={() => setMode('selection')}
+                    className="bg-cartoon-orange text-white border-2 border-black font-heading px-5 py-2.5 rounded-xl hover:bg-orange-500 cursor-pointer"
+                  >
+                    Voltar ao Menu
+                  </button>
+                </div>
               </div>
             )}
 

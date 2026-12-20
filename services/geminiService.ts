@@ -1,5 +1,21 @@
 
-import { Avatar, StoryChapter, LivingSceneConfig, LivingSceneLayer } from "../types";
+import {
+  Avatar,
+  StoryChapter,
+  LivingSceneConfig,
+  LivingSceneLayer,
+  StoryDirectionConfig,
+  DialogueTurn,
+  StoryUsageMetrics,
+  CharacterRole,
+} from "../types";
+import {
+  AGE_OPTIONS,
+  GENRE_OPTIONS,
+  ROLE_LABEL_MAP,
+  accumulateUsage,
+  createEmptyUsageMetrics,
+} from "./storyDirectionConfig";
 
 // --- CONFIGURAÇÃO DO CLIENTE (VIA SERVIDOR) ---
 
@@ -16,9 +32,21 @@ const Type = {
   BOOLEAN: 'BOOLEAN',
 } as const;
 
+export interface GeminiUsageMetadata {
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  thoughtsTokenCount?: number;
+  totalTokenCount?: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  total_input_tokens?: number;
+  total_output_tokens?: number;
+}
+
 export interface ServerGeminiResponse {
   text?: string;
   candidates?: any[];
+  usageMetadata?: GeminiUsageMetadata | null;
 }
 
 export const callServerGemini = async (payload: {
@@ -149,7 +177,7 @@ Output ONLY a continuous, detailed English description, optimized to be used dir
 };
 
 export const generateCaricatureImage = async (description: string): Promise<string> => {
-  const prompt = `cute 3d disney pixar character, ${description}, white background, soft lighting, 4k, clean composition. STRICT CONSTRAINT: Absolutely ZERO text, no letters, no words, no logos, no watermark, no captions, pure visual art`;
+  const prompt = `cute 3d disney pixar character, FULL BODY standing head-to-toe completely visible inside the frame with generous white margin around feet and head, ${description}, isolated on solid pure plain white background #FFFFFF, soft studio lighting, 4k, crisp silhouette. STRICT CONSTRAINT: Full body only (never cropped at waist or chest), no shadows on backdrop edges, absolutely ZERO text, no letters, no words, no logos, no watermark, no captions, pure visual art`;
   
   try {
     const response = await callServerGemini({
@@ -324,7 +352,7 @@ export const generateStory = async (
 
     - Capítulo 4: REVELAÇÃO EXTREMAMENTE SATISFATÓRIA, LIÇÃO DE VIDA & ENGANJAMENTO DE COMENTÁRIOS:
       * O mistério é resolvido de forma engraçada e rápida. O aprendizado da lição pedagógica ("${theme}") serve como o "superpoder secreto" que salvou o dia.
-      * Termine a ÚLTIMA LINHA com uma pergunta de escolha polarizada hilária que COMPRE a resposta imediata da criança no campo de comentários (Ex: "E você? Se pudesse salvar o dia, preferiria ter um super-sopro congelante ou um super-pulo de elástico? Responde rápido nos comentários para o algoritmo explodir!").
+      * Termine a ÚLTIMA LINHA com uma frase calorosa ou divertida encerrando o arco da história (NÃO peça para se inscrever, curtir ou comentar dentro da narrativa).
     `;
   } else if (style === 'musical') {
     styleInstructions = `
@@ -369,7 +397,7 @@ export const generateStory = async (
       
     - Capítulo 4 (RESOLUÇÃO SATISFATÓRIA & CALL TO ACTION INTERATIVO - 01:50 a 02:15s):
       * Feche o arco narrativo gerando clima de alívio e bem-estar (recompensa dopaminérgica e valores morais seguros para os pais).
-      * Termine a ÚLTIMA LINHA com um Call To Action (CTA) interativo perguntando a opinião da criança e convidando a se inscrever no canal (Ex: "E você, amiguinho? O que faria se estivesse lá? Deixe seu like e se inscreva no Cineasta Kids!").
+      * Termine com um encerramento afetivo e coerente dentro do universo da história. PROIBIDO inserir "deixe seu like", "se inscreva" ou instruções do aplicativo dentro do texto da história.
     `;
   }
 
@@ -394,7 +422,7 @@ export const generateStory = async (
 
     4. ESTRUTURA NARRATIVA E CTA:
     - Arco de fábula moderna com conflito lúdico e lição pedagógica prática sobre "${theme}".
-    - O último capítulo DEVE encerrar na última linha com uma pergunta aberta e polarizada nos últimos 2 segundos, estimulando diretamente a seção de comentários (ex: "E você? Escolheria a asa de fogo ou a capa invisível? Deixe seu comentário aqui embaixo!").
+    - O último capítulo DEVE encerrar de forma coerente, calorosa e afetiva dentro da própria história, sem chamadas comerciais nem pedidos de inscrição.
 
     Tema central e lição didática de vida: "${theme}".
     Personagens principais: ${charContext}.
@@ -532,29 +560,387 @@ export const generatePedagogicalStory = async (situation: string, goal: string, 
   }
 };
 
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export const callServerGeminiTTS = async (payload: {
+  model?: 'gemini-3.1-flash-tts-preview' | 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts';
+  text?: string;
+  voiceName?: string;
+  style?: string;
+  language?: string;
+  multiSpeaker?: {
+    speakers: { speaker: string; voice: string }[];
+    turns?: { speaker: string; text: string; style?: string }[];
+  };
+}): Promise<{
+  audioBase64: string;
+  mimeType: string;
+  sampleRate: number;
+  model: string;
+  usageMetadata?: GeminiUsageMetadata | null;
+}> => {
+  const maxAttempts = 3;
+  let lastError: any;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 35000);
+
+      let res: Response;
+      try {
+        res = await fetch('/api/gemini/tts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+      } finally {
+        window.clearTimeout(timeoutId);
+      }
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const status = Number(data?.status || res.status);
+        const err: any = new Error(data?.error || `Erro na síntese de voz (HTTP ${status})`);
+        err.status = status;
+
+        const isAuthOrInvalid =
+          status === 400 || status === 401 || status === 403 ||
+          String(err.message).toLowerCase().includes('api key not valid') ||
+          String(err.message).toLowerCase().includes('leaked');
+
+        if (isAuthOrInvalid || attempt === maxAttempts) {
+          throw err;
+        }
+        lastError = err;
+      } else if (!data?.audioBase64 || typeof data.audioBase64 !== 'string' || data.audioBase64.length < 100) {
+        const err: any = new Error('Resposta de áudio vazia ou truncada.');
+        err.status = 502;
+        if (attempt === maxAttempts) throw err;
+        lastError = err;
+      } else {
+        return data;
+      }
+    } catch (err: any) {
+      const status = Number(err?.status || 0);
+      const isPermanent =
+        status === 400 || status === 401 || status === 403 ||
+        String(err?.message || '').toLowerCase().includes('api key not valid') ||
+        String(err?.message || '').toLowerCase().includes('leaked');
+
+      if (isPermanent || attempt === maxAttempts) {
+        throw err;
+      }
+      lastError = err;
+    }
+
+    // Exponential backoff (respect rate limits cleanly during 5-avatar batches)
+    const backoffMs = attempt === 1 ? 900 : 2100;
+    await sleep(backoffMs);
+  }
+
+  throw lastError || new Error('Falha ao gerar áudio após múltiplas tentativas.');
+};
+
 export const generateSpeech = async (text: string, voiceName: string = 'Kore'): Promise<string> => {
   // Higieniza o texto antes de enviar para o sintetizador de voz (TTS)
-  // Impedindo que o locutor fale tags como [SFX:...], direções de câmera ou marcadores
   const cleanSpeechText = sanitizeScriptText(text) || text;
 
   try {
-    const response = await callServerGemini({
+    const response = await callServerGeminiTTS({
       model: 'gemini-3.1-flash-tts-preview',
-      contents: [{ parts: [{ text: cleanSpeechText }] }],
-      config: {
-        responseModalities: [Modality.AUDIO],
-        speechConfig: {
-          voiceConfig: { 
-            prebuiltVoiceConfig: { voiceName } 
-          }
-        }
-      }
+      text: cleanSpeechText,
+      voiceName,
     });
 
-    const audioData = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-    if (audioData) return audioData;
+    if (response.audioBase64) return response.audioBase64;
     throw new Error("Áudio não gerado.");
 
+  } catch (error) {
+    handleGenAIError(error);
+    throw error;
+  }
+};
+
+export const generateDialogueTurnAudio = async (
+  turn: Pick<DialogueTurn, 'text' | 'speakerName' | 'speakerType' | 'emotion' | 'voiceName'>,
+  fallbackVoice: string = 'Kore',
+  preferredModel: 'gemini-3.1-flash-tts-preview' | 'gemini-3.8-flash-lite-tts' = 'gemini-3.1-flash-tts-preview'
+): Promise<{
+  audioBase64: string;
+  model: string;
+  chars: number;
+  inputTokens: number;
+  outputTokens: number;
+}> => {
+  const cleanSpeechText = sanitizeScriptText(turn.text) || turn.text;
+  const voiceName = turn.voiceName || fallbackVoice;
+  const styleHint =
+    turn.speakerType === 'narrator'
+      ? `caloroso de contador de histórias infantil${turn.emotion ? `, com emoção de ${turn.emotion}` : ''}`
+      : `expressivo de personagem de desenho animado infantil${turn.emotion ? `, transmitindo ${turn.emotion}` : ''}`;
+
+  try {
+    const response = await callServerGeminiTTS({
+      model: preferredModel,
+      text: cleanSpeechText,
+      voiceName,
+      style: styleHint,
+    });
+
+    const usage = response.usageMetadata;
+    return {
+      audioBase64: response.audioBase64,
+      model: response.model,
+      chars: cleanSpeechText.length,
+      inputTokens: Number(usage?.promptTokenCount ?? usage?.total_input_tokens ?? usage?.input_tokens ?? 0),
+      outputTokens: Number(usage?.candidatesTokenCount ?? usage?.total_output_tokens ?? usage?.output_tokens ?? 0),
+    };
+  } catch (error) {
+    handleGenAIError(error);
+    throw error;
+  }
+};
+
+const cinematicStorySchema = {
+  type: Type.OBJECT,
+  properties: {
+    title: { type: Type.STRING },
+    educationalGoal: { type: Type.STRING },
+    chapters: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          title: { type: Type.STRING },
+          visualDescription: { type: Type.STRING },
+          visualAction: { type: Type.STRING },
+          presentAvatarIds: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+          },
+          dialogueTurns: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                speakerType: { type: Type.STRING, enum: ["narrator", "character"] },
+                avatarId: { type: Type.STRING },
+                speakerName: { type: Type.STRING },
+                emotion: { type: Type.STRING },
+                text: { type: Type.STRING },
+                visualAction: { type: Type.STRING },
+              },
+              required: ["speakerType", "speakerName", "emotion", "text", "visualAction"],
+            },
+          },
+        },
+        required: ["title", "visualDescription", "visualAction", "presentAvatarIds", "dialogueTurns"],
+      },
+    },
+  },
+  required: ["title", "chapters"],
+};
+
+export const generateCinematicStory = async (
+  theme: string,
+  characters: Avatar[],
+  direction: StoryDirectionConfig,
+  language: string = 'pt-BR',
+  narratorVoiceName: string = 'Orus'
+): Promise<{
+  title: string;
+  chapters: StoryChapter[];
+  educationalGoal?: string;
+  usageMetrics: StoryUsageMetrics;
+}> => {
+  const languageName = getLanguageName(language);
+  const ageInfo = AGE_OPTIONS.find((a) => a.value === direction.ageRange) || AGE_OPTIONS[1];
+  const genreInfo = GENRE_OPTIONS.find((g) => g.value === direction.genre) || GENRE_OPTIONS[0];
+  const effectiveGoal = direction.customGoal?.trim() || direction.goal;
+
+  const castLines = characters
+    .map((char) => {
+      const dir = direction.characterDirections.find((d) => d.avatarId === char.id);
+      const roleKey: CharacterRole = dir?.role || 'ally';
+      const roleLabel = ROLE_LABEL_MAP[roleKey] || roleKey;
+      const voiceName = dir?.voiceName || 'Kore';
+      return `- ID="${char.id}" | NOME="${char.name}" | FUNÇÃO="${roleLabel}" (${roleKey}) | VOZ="${voiceName}" | IDENTIDADE VISUAL PERMANENTE="${char.description}"`;
+    })
+    .join('\n');
+
+  const formatRule =
+    direction.narrativeFormat === 'dialogue'
+      ? `
+FORMATO OBRIGATÓRIO: OPÇÃO A — DIÁLOGOS (SEM NARRADOR!)
+- É TERMINANTEMENTE PROIBIDO usar speakerType="narrator". TODAS as falas devem ser speakerType="character".
+- Os personagens conduzem a história inteira conversando entre si com continuidade e reações naturais.
+- As ações e mudanças de ambiente acontecem em "visualAction" e "visualDescription", não em narração em voz alta.`
+      : direction.narrativeFormat === 'narration_with_dialogue'
+      ? `
+FORMATO OBRIGATÓRIO: OPÇÃO B — NARRAÇÃO COM DIÁLOGOS
+- Use speakerType="narrator" (speakerName="Narrador") apenas para contextualizar cenas e transições de forma concisa (sem excesso e sem repetir o que já está óbvio na imagem).
+- Use speakerType="character" para falas importantes que dão personalidade, humor e emoção aos personagens.`
+      : `
+FORMATO OBRIGATÓRIO: OPÇÃO C — NARRATIVA MISTA
+- Alterne naturalmente entre speakerType="narrator" (speakerName="Narrador") para introduzir situações/conectar cenas e speakerType="character" para diálogos significativos que conduzem os acontecimentos.`;
+
+  const prompt = `
+Você é um Diretor e Roteirista Sênior de Desenhos Animados Infantis do estúdio "Cineasta Kids".
+Crie um roteiro cinematográfico original dividido em 4 cenas/capítulos coesos, pronto para ser produzido com vozes distintas e semi-animação.
+
+IDIOMA OBRIGATÓRIO DAS FALAS E TÍTULOS: ${languageName}.
+IDIOMA OBRIGATÓRIO DE "visualDescription": Inglês (prompt de ilustração 3D estilo Pixar).
+
+ELENCO E DIREÇÃO DE PERSONAGENS (RESPEITE RIGOROSAMENTE AS ESCOLHAS DO USUÁRIO):
+${castLines}
+
+REGRAS DE FUNÇÃO NARRATIVA (NÃO CONFUNDA FUNÇÃO COM QUANTIDADE DE FALAS):
+- Protagonista: conduz a jornada, toma as principais decisões e vive a transformação.
+- Coprotagonista: divide o protagonismo e a resolução com o protagonista.
+- Aliado: pode aparecer bastante, reage e ajuda, mas NÃO rouba o protagonismo.
+- Mentor: pode aparecer pouco, mas entrega o conselho ou pista decisiva.
+- Antagonista ou desafio: gera conflito lúdico adequado à idade (se não houver no elenco, NÃO invente um vilão humano/extra).
+- Participação especial: aparição breve e memorável em uma cena-chave.
+
+QUESTIONÁRIO DE ORIENTAÇÃO:
+- Idade da criança: ${ageInfo.label} (${ageInfo.guidance})
+- Objetivo da história: ${effectiveGoal}
+- Estilo/Gênero: ${genreInfo.label} (${genreInfo.desc})
+- Ideia central / gancho extra: ${theme?.trim() || 'Crie uma aventura original alinhada ao objetivo e estilo escolhidos.'}
+
+${formatRule}
+
+ESTRUTURA NARRATIVA DE 9 ELEMENTOS (ORGANIZE NATURALMENTE NAS 4 CENAS):
+1. Apresentação dos personagens
+2. Contextualização do ambiente
+3. Acontecimento inicial
+4. Desenvolvimento da história
+5. Problema, descoberta ou desafio
+6. Interação real entre os personagens (perguntas, respostas, reações, continuidade!)
+7. Momento de maior interesse ou surpresa (clímax)
+8. Resolução
+9. Encerramento coerente e afetivo
+
+REGRAS DE QUALIDADE E PROIBIÇÕES ABSOLUTAS:
+- PROIBIDO inserir qualquer instrução sobre como usar o aplicativo, "deixe seu like", "se inscreva", "comente aqui embaixo" ou chamadas comerciais dentro da história ou no final!
+- PROIBIDO colocar tags técnicas como [SFX: ...], [Câmera], [Música] ou nomes de personagem dentro do campo "text". O campo "text" é APENAS a fala limpa que será lida em voz alta.
+- PROIBIDO diálogos artificiais ou personagens falando sem função narrativa. Não coloque todos falando o tempo todo.
+- Respeite a personalidade e idade alvo: use humor leve, criatividade, brincadeiras com palavras e onomatopeias naturais dentro da fala quando fizer sentido.
+- Cada cena deve ter entre 3 e 5 turnos em "dialogueTurns" (total enxuto e gostoso de ouvir, ~12 a 20 falas na história inteira).
+- Para cada turno com speakerType="character", preencha OBRIGATORIAMENTE "avatarId" com o ID exato do personagem listado acima e "speakerName" com o NOME exato.
+- Para cada cena, preencha "presentAvatarIds" com os IDs dos personagens visíveis na cena.
+- Em "visualDescription" (Inglês), preserve a IDENTIDADE VISUAL PERMANENTE (aparência, cores, roupas, espécie) dos personagens presentes na cena, estilo 3D Pixar colorido, iluminação cinematográfica. STRICT CONSTRAINT: ZERO text, no letters, no words, no logos, no watermark, no captions.
+- Para "emotion", use uma palavra/expressão curta em português para guiar a interpretação vocal (ex: "curioso", "empolgado", "surpreso", "carinhoso", "brincalhão", "preocupado", "alegre").
+`;
+
+  try {
+    const response = await callServerGemini({
+      model: 'gemini-3.6-flash',
+      contents: prompt,
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: cinematicStorySchema,
+        temperature: 0.85,
+      },
+    });
+
+    const json = cleanAndParseJSON(response.text);
+    if (!json.title || !Array.isArray(json.chapters) || json.chapters.length === 0) {
+      throw new Error("A IA retornou um roteiro incompleto. Tente novamente.");
+    }
+
+    const dirMap = new Map(direction.characterDirections.map((d) => [d.avatarId, d]));
+    const avatarById = new Map(characters.map((c) => [c.id, c]));
+    const avatarByName = new Map(characters.map((c) => [c.name.trim().toLowerCase(), c]));
+
+    const chapters: StoryChapter[] = json.chapters.map((ch: any, chIdx: number) => {
+      const rawTurns: any[] = Array.isArray(ch.dialogueTurns) ? ch.dialogueTurns : [];
+      const sanitizedTurns: DialogueTurn[] = rawTurns
+        .map((t: any, tIdx: number) => {
+          const isNarratorForcedOff = direction.narrativeFormat === 'dialogue';
+          let speakerType: 'narrator' | 'character' =
+            t.speakerType === 'narrator' && !isNarratorForcedOff ? 'narrator' : 'character';
+
+          let matchedAvatar: Avatar | undefined;
+          if (speakerType === 'character') {
+            matchedAvatar =
+              (t.avatarId && avatarById.get(String(t.avatarId))) ||
+              (t.speakerName && avatarByName.get(String(t.speakerName).trim().toLowerCase()));
+            if (!matchedAvatar && characters.length === 1) {
+              matchedAvatar = characters[0];
+            }
+          }
+
+          if (speakerType === 'character' && !matchedAvatar) {
+            // If format allows narrator and avatar wasn't matched, assign narrator cleanly
+            if (!isNarratorForcedOff) {
+              speakerType = 'narrator';
+            } else {
+              matchedAvatar = characters[0];
+            }
+          }
+
+          const charDir = matchedAvatar ? dirMap.get(matchedAvatar.id) : undefined;
+          const cleanText = sanitizeScriptText(t.text);
+          if (!cleanText) return null;
+
+          return {
+            id: `c${chIdx}_t${tIdx}`,
+            speakerType,
+            avatarId: speakerType === 'character' ? matchedAvatar?.id : undefined,
+            speakerName: speakerType === 'narrator' ? 'Narrador' : matchedAvatar?.name || t.speakerName || 'Personagem',
+            role: speakerType === 'character' ? charDir?.role : undefined,
+            emotion: sanitizeScriptText(t.emotion) || 'expressivo',
+            text: cleanText,
+            visualAction: sanitizeScriptText(t.visualAction) || '',
+            voiceName: speakerType === 'narrator' ? narratorVoiceName : charDir?.voiceName || 'Kore',
+          } as DialogueTurn;
+        })
+        .filter((item): item is DialogueTurn => Boolean(item));
+
+      const consolidatedText = sanitizedTurns
+        .map((t) => (t.speakerType === 'narrator' ? t.text : `${t.speakerName}: "${t.text}"`))
+        .join('\n');
+
+      const validPresentIds = Array.isArray(ch.presentAvatarIds)
+        ? ch.presentAvatarIds.filter((pid: string) => avatarById.has(pid))
+        : [];
+      const turnAvatarIds = sanitizedTurns
+        .map((t) => t.avatarId)
+        .filter((aid): aid is string => Boolean(aid));
+      const presentAvatarIds = Array.from(new Set([...validPresentIds, ...turnAvatarIds]));
+      if (presentAvatarIds.length === 0 && characters[0]) {
+        presentAvatarIds.push(characters[0].id);
+      }
+
+      return {
+        title: sanitizeScriptText(ch.title) || `Cena ${chIdx + 1}`,
+        text: consolidatedText,
+        visualDescription: ch.visualDescription || '',
+        visualAction: sanitizeScriptText(ch.visualAction) || '',
+        presentAvatarIds,
+        dialogueTurns: sanitizedTurns,
+      };
+    });
+
+    const usage = response.usageMetadata;
+    const usageMetrics = accumulateUsage(createEmptyUsageMetrics('cinematic'), 'cinematic', {
+      textModel: 'gemini-3.6-flash',
+      textCalls: 1,
+      textInputTokens: Number(usage?.promptTokenCount ?? usage?.total_input_tokens ?? usage?.input_tokens ?? 0),
+      textOutputTokens:
+        Number(usage?.candidatesTokenCount ?? usage?.total_output_tokens ?? usage?.output_tokens ?? 0) +
+        Number(usage?.thoughtsTokenCount ?? 0),
+    });
+
+    return {
+      title: sanitizeScriptText(json.title) || json.title,
+      chapters,
+      educationalGoal: json.educationalGoal || effectiveGoal,
+      usageMetrics,
+    };
   } catch (error) {
     handleGenAIError(error);
     throw error;
@@ -740,7 +1126,7 @@ export interface LivingScenePackageResponse {
 }
 
 export const generateLayerStickerImage = async (assetPrompt: string): Promise<string> => {
-  const prompt = `${assetPrompt}, full body, complete character or animal visible walking or moving in clean side profile view facing strictly to the RIGHT toward the right edge of the frame, isolated on solid pure plain white background #FFFFFF, vibrant saturated colors, 3D Pixar children animated movie style, high resolution. STRICT CONSTRAINT: Must face RIGHT (never left, never back view), zero text, no letters, no words, clean solid plain white background`;
+  const prompt = `${assetPrompt}, FULL BODY head-to-toe completely visible inside the frame occupying about 75% of the square height with generous white margin around all edges, clean side profile or 3/4 dynamic view facing strictly to the RIGHT toward the right edge of the frame; if riding a skateboard, scooter, bicycle, vehicle or animal, the character stands or sits clearly ON TOP with the transport spanning proportionally 80%-110% of the character height directly beneath the feet, isolated on solid pure plain white background #FFFFFF, vibrant saturated colors, 3D Pixar children animated movie style, high resolution. STRICT CONSTRAINT: Must face RIGHT (never left, never back view), zero circular border, zero frame, zero text, no letters, no words, clean solid plain white background`;
   try {
     const response = await callServerGemini({
       model: 'gemini-3.1-flash-lite-image',
@@ -804,11 +1190,14 @@ Você é o DIRETOR DE ANIMAÇÃO DE CENAS VIVAS do Cineasta Kids. Sua função �
 REGRAS DE OURO - NUNCA QUEBRE:
 1. ATORES EM MOVIMENTO REAL (ZERO SELOS ESTÁTICOS): Os elementos NÃO são selos ou adesivos fixos nos cantos da tela. Eles são ANIMAIS e PERSONAGENS que ATRAVESSAM A TELA CAMINHANDO (walk_across) ou ENTRAM ANDANDO e param para participar (enter_and_stay), ou VOAM (fly_across).
 2. COERÊNCIA TEMÁTICA TOTAL: Apenas crie animais e personagens que pertençam ao universo da história. Se for floresta: leão, raposa, macaco, passarinho. Se for conto de fadas: cavalinho, coelho, princesa. Zero anacronismos.
-3. VISTA DE PERFIL (PROFILE SIDE VIEW): Para que o animal/personagem pareça estar realmente andando pelo cenário, o asset_prompt DEVE especificar: "full body profile side view of [animal/personagem] walking, Pixar 3D animated style, isolated on clean solid pure white background #FFFFFF".
-4. SINCRONIA COM A NARRATIVA: Identifique o momento da história em que cada animal/ação acontece e configure enter_at_seconds para sincronizar com a narração (ex: 0.5s para o primeiro, 3.5s para o segundo).
-5. DURAÇÃO DA TRAVESSIA: duration_seconds deve ser de 5.0 a 8.0 segundos para um passo natural e cadenciado.
-6. ALTITUDE: Animais terrestres usam altitude "ground" (ficam no chão do cenário). Aves/insetos usam altitude "sky" (voam no céu).
-7. NÚMERO DE ATORES: 1 a 3 atores dinâmicos por cena para garantir clareza visual e foco das crianças.
+3. VISTA DE PERFIL + PADRÃO DE PROPORÇÃO (REFERÊNCIA BOTKIDS): O asset_prompt DEVE gerar personagem/animal DE CORPO INTEIRO (nunca em círculo ou busto!) ocupando ~75% da altura do quadro com margem branca ao redor. Quando o personagem estiver andando de skate, patinete, bicicleta, carrinho ou animal, o transporte deve ficar claramente EMBAIXO dos pés com comprimento proporcional (80% a 110% da altura do personagem). Exemplos:
+   - "full body profile side view of [personagem] riding a wooden skateboard with chunky yellow wheels directly beneath feet, skateboard length ~85% of character height, Pixar 3D animated style, isolated on clean solid pure white background #FFFFFF"
+   - "full body profile side view of [animal/personagem] walking, Pixar 3D animated style, isolated on clean solid pure white background #FFFFFF"
+4. ESCALA PADRÃO (position.scale): Use scale entre 0.90 e 1.05 para atores/veículos de solo (garante ~22%-26% da altura do vídeo 16:9, bem legível e sem invadir a cena principal) e entre 0.85 e 1.00 para aves/insetos aéreos (~11%-13% da altura).
+5. SINCRONIA COM A NARRATIVA: Identifique o momento da história em que cada animal/ação acontece e configure enter_at_seconds para sincronizar com a narração (ex: 0.5s para o primeiro, 3.5s para o segundo).
+6. DURAÇÃO DA TRAVESSIA: duration_seconds deve ser de 5.0 a 8.0 segundos para um passo natural e cadenciado.
+7. ALTITUDE: Animais terrestres/veículos usam altitude "ground" (ficam no chão do cenário). Aves/insetos usam altitude "sky" (voam no céu).
+8. NÚMERO DE ATORES: 1 a 3 atores dinâmicos por cena para garantir clareza visual e foco das crianças.
 
 FORMATO DE SAÍDA OBRIGATÓRIO - JSON PURO:
 {

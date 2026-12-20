@@ -2,6 +2,16 @@
 // Supports: Ken Burns, 3D Parallax/Depth Illusion, Real-Time Physics Particles, Breathing Loop, Dynamic Karaoke Subtitles (Shorts Style), Living Layered Scenes & 3D Gold Pop Title.
 
 import { LivingSceneLayer, LivingSceneConfig } from '../types';
+import { safeDecodePCMToAudioBuffer } from './audioUtils';
+import {
+  ParadeTurnPlan,
+  AvatarCutoutSprite,
+  drawCharacterParadeLayer,
+  processAvatarCutout,
+} from './characterParadeEngine';
+
+export { processAvatarCutout };
+export type { AvatarCutoutSprite };
 
 export type MotionPreset = 'aventura' | 'calmo' | 'divertido';
 export type MotionMode = 'free' | 'premium'; // Free: Ken Burns simples | Premium: História Viva (Parallax + Partículas + Respiração + Avatares)
@@ -238,25 +248,12 @@ const createFallbackImage = (): HTMLImageElement => {
 /**
  * Decodes 16-bit PCM Little Endian Mono 24kHz Base64 string directly to an AudioBuffer
  */
-export const decodeBase64PCMToAudioBuffer = (audioCtx: AudioContext, base64: string): AudioBuffer => {
-  const cleanBase64 = base64.includes('base64,') ? base64.split('base64,')[1] : base64;
-  const binaryString = window.atob(cleanBase64.trim());
-  const len = binaryString.length;
-  const numOfSamples = Math.floor(len / 2);
-  const audioBuffer = audioCtx.createBuffer(1, numOfSamples, 24000);
-  const channelData = audioBuffer.getChannelData(0);
-
-  const dataView = new DataView(new ArrayBuffer(len));
-  for (let i = 0; i < len; i++) {
-    dataView.setUint8(i, binaryString.charCodeAt(i));
-  }
-
-  for (let i = 0; i < numOfSamples; i++) {
-    const int16Sample = dataView.getInt16(i * 2, true);
-    channelData[i] = int16Sample / 32768.0;
-  }
-
-  return audioBuffer;
+export const decodeBase64PCMToAudioBuffer = (
+  audioCtx: AudioContext,
+  base64: string,
+  sampleRate: number = 24000
+): AudioBuffer => {
+  return safeDecodePCMToAudioBuffer(audioCtx, base64, sampleRate);
 };
 
 /**
@@ -505,15 +502,27 @@ export const drawLivingSceneLayers = (
     const altitude =
       layer.altitude || (movementType === 'fly_across' ? 'sky' : 'ground');
 
-    // Imagem limpa com chroma-key
-    const cleanImg = processStickerChromaKey(img);
+    // Imagem limpa com recorte de borda (preserva olhos/brancos internos) + fallback para chroma-key clássico
+    const cutout = processAvatarCutout(img);
+    const cleanImg = cutout.mode === 'transparent_sprite' ? cutout.canvas : processStickerChromaKey(img);
     const imgWidth = cleanImg instanceof HTMLCanvasElement ? cleanImg.width : cleanImg.naturalWidth || 400;
     const imgHeight = cleanImg instanceof HTMLCanvasElement ? cleanImg.height : cleanImg.naturalHeight || 400;
     const imgAspect = imgWidth / imgHeight;
 
-    // Tamanho proporcional ao cenário infantil (ator de cena em destaque, não adesivo minúsculo)
-    const baseScale = layer.position?.scale ?? 0.85;
-    const targetHeight = (isPortrait ? height * 0.28 : height * 0.40) * baseScale;
+    // Padrão oficial de tamanho calibrado pelo vídeo de referência BotKids (1280x720):
+    // - Atores/veículos de solo: ~24.5% da altura em 16:9 (~176px @ 720p) | ~15.5% em 9:16 (~198px @ 1280p)
+    // - Criaturas aéreas (aves/insetos): ~12.5% em 16:9 (~90px) | ~9.5% em 9:16 (~121px)
+    const baseScale = layer.position?.scale ?? 0.95;
+    const trimmedFactor = cutout.mode === 'transparent_sprite' ? 1.0 : 1.48;
+    const targetRatio =
+      altitude === 'sky'
+        ? isPortrait
+          ? 0.095
+          : 0.125
+        : isPortrait
+        ? 0.155
+        : 0.245;
+    const targetHeight = height * targetRatio * baseScale * trimmedFactor;
     const targetWidth = targetHeight * imgAspect;
 
     // Posição Y base de acordo com a altitude
@@ -635,6 +644,167 @@ export const drawLivingSceneLayers = (
   });
 };
 
+export interface ActiveSpeakerInfo {
+  speakerType: 'narrator' | 'character';
+  avatarId?: string;
+  speakerName: string;
+  emotion?: string;
+}
+
+export interface CastAvatarRenderItem {
+  id: string;
+  name: string;
+  img: HTMLImageElement | HTMLCanvasElement;
+  cutout?: AvatarCutoutSprite;
+}
+
+/**
+ * Draws a crisp, rounded speaker name badge cleanly positioned without overlapping subtitles.
+ */
+const drawSpeakerBadge = (
+  ctx: CanvasRenderingContext2D,
+  label: string,
+  centerX: number,
+  centerY: number,
+  isNarrator: boolean,
+  isPortrait: boolean
+) => {
+  const cleanLabel = sanitizeText(label);
+  if (!cleanLabel) return;
+
+  ctx.save();
+  const fontSize = isPortrait ? 20 : 21;
+  ctx.font = `700 ${fontSize}px "Fredoka", "Arial Rounded MT Bold", "Segoe UI", sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  const padX = 18;
+  const badgeHeight = isPortrait ? 34 : 36;
+  const textWidth = ctx.measureText(cleanLabel).width;
+  const badgeWidth = textWidth + padX * 2;
+  const x = centerX - badgeWidth / 2;
+  const y = centerY - badgeHeight / 2;
+  const r = badgeHeight / 2;
+
+  ctx.fillStyle = isNarrator ? 'rgba(30, 41, 59, 0.92)' : '#FFD700';
+  ctx.strokeStyle = '#000000';
+  ctx.lineWidth = 3.5;
+
+  ctx.beginPath();
+  ctx.roundRect(x, y, badgeWidth, badgeHeight, r);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = isNarrator ? '#FFFFFF' : '#000000';
+  ctx.fillText(cleanLabel, centerX, centerY + 1);
+  ctx.restore();
+};
+
+/**
+ * Draws cast avatars with clear active-speaker highlight (NO lip-sync).
+ * Speaking character scales up with golden glow and subtle bounce; others gently dim and stay calm.
+ */
+const drawActiveCastOverlay = (
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  elapsedMs: number,
+  castAvatars: CastAvatarRenderItem[],
+  activeSpeaker: ActiveSpeakerInfo,
+  isPortrait: boolean
+) => {
+  if (!castAvatars || castAvatars.length === 0) return;
+
+  const visibleCast = castAvatars.slice(0, 4);
+  const count = visibleCast.length;
+  const baseSize = isPortrait ? (count <= 2 ? 78 : 64) : count <= 2 ? 96 : 80;
+  const marginX = isPortrait ? 26 : 44;
+  const gap = isPortrait ? 16 : 22;
+
+  // Place avatars near bottom-left/right flanks ABOVE the subtitle band so nothing overlaps text
+  const baseCenterY = isPortrait ? height - 335 : height - 205;
+
+  visibleCast.forEach((member, idx) => {
+    const isSpeaking =
+      activeSpeaker.speakerType === 'character' &&
+      ((activeSpeaker.avatarId && member.id === activeSpeaker.avatarId) ||
+        member.name.trim().toLowerCase() === activeSpeaker.speakerName.trim().toLowerCase());
+
+    const scale = isSpeaking ? 1.14 : 0.86;
+    const size = baseSize * scale;
+    const bounce = isSpeaking ? Math.abs(Math.sin((elapsedMs / 1000) * 6.0)) * 10 : 0;
+
+    let centerX: number;
+    if (count === 1) {
+      centerX = marginX + baseSize * 0.65;
+    } else if (count === 2) {
+      centerX = idx === 0 ? marginX + baseSize * 0.6 : width - marginX - baseSize * 0.6;
+    } else if (idx < Math.ceil(count / 2)) {
+      centerX = marginX + baseSize * 0.6 + idx * (baseSize + gap);
+    } else {
+      const rightIdx = idx - Math.ceil(count / 2);
+      centerX = width - marginX - baseSize * 0.6 - rightIdx * (baseSize + gap);
+    }
+
+    const centerY = baseCenterY - bounce;
+
+    ctx.save();
+    ctx.globalAlpha = isSpeaking ? 1.0 : 0.62;
+
+    if (isSpeaking) {
+      ctx.shadowColor = 'rgba(255, 215, 0, 0.85)';
+      ctx.shadowBlur = 18;
+    }
+
+    // Outer Ring
+    ctx.beginPath();
+    ctx.arc(centerX, centerY, size / 2 + (isSpeaking ? 6 : 3), 0, Math.PI * 2);
+    ctx.fillStyle = isSpeaking ? '#FFD700' : '#475569';
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.lineWidth = isSpeaking ? 4 : 2.5;
+    ctx.strokeStyle = '#000000';
+    ctx.stroke();
+
+    // Inner White Ring
+    ctx.beginPath();
+    ctx.arc(centerX, centerY, size / 2 + 1.5, 0, Math.PI * 2);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fill();
+
+    // Avatar Image Clip
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(centerX, centerY, size / 2, 0, Math.PI * 2);
+    ctx.clip();
+    ctx.drawImage(member.img, centerX - size / 2, centerY - size / 2, size, size);
+    ctx.restore();
+
+    // Compact Name Pill underneath
+    const pillFontSize = isSpeaking ? 15 : 13;
+    ctx.font = `700 ${pillFontSize}px "Fredoka", "Arial Rounded MT Bold", "Segoe UI", sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const shortName = member.name.length > 14 ? member.name.slice(0, 13) + '…' : member.name;
+    const pillW = Math.max(58, ctx.measureText(shortName).width + 16);
+    const pillH = isSpeaking ? 24 : 20;
+    const pillY = centerY + size / 2 + 12;
+
+    ctx.fillStyle = isSpeaking ? '#FFD700' : 'rgba(15, 23, 42, 0.85)';
+    ctx.strokeStyle = '#000000';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.roundRect(centerX - pillW / 2, pillY - pillH / 2, pillW, pillH, pillH / 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = isSpeaking ? '#000000' : '#FFFFFF';
+    ctx.fillText(shortName, centerX, pillY + 0.5);
+
+    ctx.restore();
+  });
+};
+
 /**
  * Main Frame Rendering Function for Cineasta Motion Engine
  */
@@ -643,6 +813,7 @@ export const renderMotionSceneFrame = ({
   canvas,
   img,
   progress,
+  turnProgress,
   elapsedMs,
   preset = 'calmo',
   mode = 'premium',
@@ -650,16 +821,21 @@ export const renderMotionSceneFrame = ({
   chapterTitle,
   chapterText,
   avatarImages = [],
+  castAvatars,
+  activeSpeaker,
   livingLayers = [],
   titleAnimation = 'cineasta_kids_gold_pop',
   particleSystem,
   aspectRatio = '16:9',
   subtitleStyle = 'karaoke',
+  paradeEnabled = false,
+  paradeTurnPlan,
 }: {
   ctx: CanvasRenderingContext2D;
   canvas: HTMLCanvasElement;
   img: HTMLImageElement;
-  progress: number; // 0.0 -> 1.0
+  progress: number; // 0.0 -> 1.0 (whole scene)
+  turnProgress?: number; // 0.0 -> 1.0 (current dialogue turn, if any)
   elapsedMs: number;
   preset: MotionPreset;
   mode: MotionMode;
@@ -667,11 +843,15 @@ export const renderMotionSceneFrame = ({
   chapterTitle: string;
   chapterText: string;
   avatarImages?: HTMLImageElement[];
-  livingLayers?: { layer: LivingSceneLayer; img: HTMLImageElement }[];
+  castAvatars?: CastAvatarRenderItem[];
+  activeSpeaker?: ActiveSpeakerInfo;
+  livingLayers?: { layer: LivingSceneLayer; img: HTMLImageElement | HTMLCanvasElement }[];
   titleAnimation?: 'cineasta_kids_gold_pop' | 'none' | string;
   particleSystem?: MotionParticleSystem;
   aspectRatio?: '16:9' | '9:16';
   subtitleStyle?: SubtitleStyle;
+  paradeEnabled?: boolean;
+  paradeTurnPlan?: ParadeTurnPlan;
 }) => {
   const width = canvas.width;
   const height = canvas.height;
@@ -679,20 +859,18 @@ export const renderMotionSceneFrame = ({
   const isPremium = mode === 'premium';
   const elapsedSec = elapsedMs / 1000;
 
-  // Sanitiza rigorosamente títulos e textos de qualquer tag residual ([SFX], etc.)
-  const cleanTitle = sanitizeText(chapterTitle);
+  // Sanitiza rigorosamente textos de qualquer tag residual ([SFX], etc.)
   const cleanText = sanitizeText(chapterText);
+  const subtitleProgress = typeof turnProgress === 'number' ? turnProgress : progress;
 
   ctx.clearRect(0, 0, width, height);
 
   // 1. Ken Burns Calculations (Direction varies smoothly based on sceneIndex)
-  // Directions: 0 = ZoomIn + PanLeft, 1 = ZoomOut + PanRight, 2 = ZoomIn + PanUp, 3 = ZoomOut + PanCenter
   const dir = sceneIndex % 4;
   let zoomStart = 1.0;
   let zoomEnd = preset === 'aventura' ? 1.18 : preset === 'divertido' ? 1.14 : 1.10;
 
   if (dir === 1 || dir === 3) {
-    // Invert zoom direction
     const temp = zoomStart;
     zoomStart = zoomEnd;
     zoomEnd = temp;
@@ -720,9 +898,7 @@ export const renderMotionSceneFrame = ({
   let tiltOffset = 0;
 
   if (isPremium) {
-    // Breathing cycle (~2 seconds loop)
     breathingScale = 1.0 + Math.sin((elapsedMs / 1000) * Math.PI) * 0.015;
-    // Gentle 3D parallax tilt
     tiltOffset = Math.sin((elapsedMs / 1500) * Math.PI) * 8;
   }
 
@@ -748,7 +924,7 @@ export const renderMotionSceneFrame = ({
   ctx.drawImage(img, drawX, drawY, finalDrawWidth, finalDrawHeight);
   ctx.restore();
 
-  // 3. Draw Living Scene Layered Stickers (Stickers / Characters popping in with bounce)
+  // 3. Draw Living Scene Layered Actors (walking / flying profile actors)
   if (livingLayers && livingLayers.length > 0) {
     drawLivingSceneLayers(ctx, width, height, elapsedSec, livingLayers, isPortrait);
   }
@@ -758,24 +934,55 @@ export const renderMotionSceneFrame = ({
     particleSystem.updateAndDraw(ctx);
   }
 
-  // 5. 3D Sparkling Gold "Cineasta Kids" Title Animation (If enabled or in Living Scene)
+  // 5. 3D Sparkling Gold "Cineasta Kids" Title Animation (never draws chapter title caption!)
   if (titleAnimation === 'cineasta_kids_gold_pop') {
     drawCineastaKidsGoldPopTitle(ctx, width, height, elapsedSec, isPortrait);
   }
 
-  // 6. Contrast Vignette / Dark Bottom Gradient for Subtitles (apenas se não for tela limpa)
+  // 6. Contrast Vignette / Dark Bottom Gradient for Subtitles (only if not clean mode)
   if (subtitleStyle !== 'clean') {
-    const gradientHeight = isPortrait ? height * 0.45 : height * 0.38;
+    const gradientHeight = isPortrait ? height * 0.45 : height * 0.40;
     const grad = ctx.createLinearGradient(0, height - gradientHeight, 0, height);
     grad.addColorStop(0, 'rgba(0, 0, 0, 0.0)');
-    grad.addColorStop(0.3, 'rgba(0, 0, 0, 0.55)');
-    grad.addColorStop(1, 'rgba(0, 0, 0, 0.90)');
+    grad.addColorStop(0.32, 'rgba(0, 0, 0, 0.58)');
+    grad.addColorStop(1, 'rgba(0, 0, 0, 0.92)');
     ctx.fillStyle = grad;
     ctx.fillRect(0, height - gradientHeight, width, gradientHeight);
   }
 
-  // 7. Talking Avatars Overlay (Premium Mode) - Se não houver livingLayers exclusivos
-  if (isPremium && avatarImages && avatarImages.length > 0 && (!livingLayers || livingLayers.length === 0)) {
+  // 7. Surprise Character Parade Layer (independent bottom-stage layer with rotating vehicles & mic)
+  const useParadeForFrame = Boolean(paradeEnabled && paradeTurnPlan);
+  if (useParadeForFrame && paradeTurnPlan) {
+    let paradeAvatarImg: HTMLImageElement | HTMLCanvasElement | undefined;
+    let paradeAvatarCutout: AvatarCutoutSprite | undefined;
+    if (paradeTurnPlan.speakerType === 'character') {
+      const targetId = activeSpeaker?.avatarId || paradeTurnPlan.speakerId;
+      const targetName = (activeSpeaker?.speakerName || paradeTurnPlan.speakerName || '').trim().toLowerCase();
+      const matched =
+        castAvatars?.find((c) => c.id === targetId) ||
+        castAvatars?.find((c) => c.name.trim().toLowerCase() === targetName);
+      paradeAvatarImg = matched?.img || avatarImages?.[0];
+      paradeAvatarCutout = matched?.cutout;
+    }
+
+    drawCharacterParadeLayer({
+      ctx,
+      width,
+      height,
+      isPortrait,
+      subtitleStyle,
+      elapsedMs,
+      turnProgress: subtitleProgress,
+      turnPlan: paradeTurnPlan,
+      avatarImg: paradeAvatarImg,
+      avatarCutout: paradeAvatarCutout,
+      speakerName: activeSpeaker?.speakerName || paradeTurnPlan.speakerName,
+      emotion: activeSpeaker?.emotion,
+    });
+  } else if (activeSpeaker && castAvatars && castAvatars.length > 0 && (!livingLayers || livingLayers.length === 0)) {
+    // Classic static active-speaker highlight when parade is disabled
+    drawActiveCastOverlay(ctx, width, height, elapsedMs, castAvatars, activeSpeaker, isPortrait);
+  } else if (isPremium && avatarImages && avatarImages.length > 0 && (!livingLayers || livingLayers.length === 0)) {
     avatarImages.slice(0, 2).forEach((avImg, idx) => {
       const isLeft = idx === 0;
       const bounce = Math.abs(Math.sin((elapsedMs / 1000) * 5.5)) * 14;
@@ -784,22 +991,19 @@ export const renderMotionSceneFrame = ({
       const avY = height - (isPortrait ? 360 : 210) - bounce;
 
       ctx.save();
-      // Outer Glow / Ring
       ctx.beginPath();
       ctx.arc(avX + avSize / 2, avY + avSize / 2, avSize / 2 + 6, 0, Math.PI * 2);
-      ctx.fillStyle = '#FFD700'; // Yellow Gold Ring
+      ctx.fillStyle = '#FFD700';
       ctx.fill();
       ctx.lineWidth = 4;
       ctx.strokeStyle = '#000000';
       ctx.stroke();
 
-      // White inner ring
       ctx.beginPath();
       ctx.arc(avX + avSize / 2, avY + avSize / 2, avSize / 2 + 2, 0, Math.PI * 2);
       ctx.fillStyle = '#FFFFFF';
       ctx.fill();
 
-      // Avatar Clip
       ctx.beginPath();
       ctx.arc(avX + avSize / 2, avY + avSize / 2, avSize / 2, 0, Math.PI * 2);
       ctx.clip();
@@ -808,20 +1012,34 @@ export const renderMotionSceneFrame = ({
     });
   }
 
-  // Se modo for 'clean' (Tela Limpa / Imersão Total), não renderiza blocos de texto
+  // If mode is 'clean', skip subtitles (keeping visual scene & parade clean)
   if (subtitleStyle === 'clean') {
     return;
   }
 
-  // 6. Dynamic Karaoke Subtitles (Shorts / Reels Style) or Classic
+  // 8. Optional Speaker Name Badge above subtitle (dialogue / mixed mode)
+  if (activeSpeaker && activeSpeaker.speakerName) {
+    const badgeY =
+      subtitleStyle === 'karaoke'
+        ? height - (isPortrait ? 245 : 154)
+        : height - (isPortrait ? 242 : 162);
+    drawSpeakerBadge(
+      ctx,
+      activeSpeaker.speakerName,
+      width / 2,
+      badgeY,
+      activeSpeaker.speakerType === 'narrator',
+      isPortrait
+    );
+  }
+
+  // 9. Dynamic Karaoke Subtitles (Shorts / Reels Style) or Classic
   const words = cleanText.split(' ').filter(Boolean);
   if (words.length === 0) return;
 
   if (subtitleStyle === 'karaoke') {
-    // LEGENDA DINÂMICA ESTILO SHORTS / REELS (PALAVRA POR PALAVRA / KARAOKÊ DE ALTA RETENÇÃO)
-    const activeWordIdx = Math.min(words.length - 1, Math.max(0, Math.floor(progress * words.length)));
-    
-    // Chunk words in groups of 4-5 words centered around active word
+    const activeWordIdx = Math.min(words.length - 1, Math.max(0, Math.floor(subtitleProgress * words.length)));
+
     const chunkSize = isPortrait ? 4 : 5;
     const currentChunkIndex = Math.floor(activeWordIdx / chunkSize);
     const chunkWords = words.slice(currentChunkIndex * chunkSize, (currentChunkIndex + 1) * chunkSize);
@@ -831,10 +1049,9 @@ export const renderMotionSceneFrame = ({
     const fontFamily = '"Fredoka", "Arial Rounded MT Bold", "Segoe UI", sans-serif';
     let baseFontSize = isPortrait ? 36 : 38;
     const activeScale = 1.12;
-    const subY = height - (isPortrait ? 180 : 92);
+    const subY = height - (isPortrait ? 175 : 88);
     const maxAllowedWidth = width - (isPortrait ? 60 : 120);
 
-    // Explicitly reset alignment and stroke rendering to prevent overlap/collision
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.lineJoin = 'round';
@@ -843,7 +1060,7 @@ export const renderMotionSceneFrame = ({
     const measureChunk = (fontSize: number) => {
       const activeSize = Math.round(fontSize * activeScale);
       const wordGap = Math.max(14, Math.round(fontSize * 0.45));
-      const strokePad = 6; // reserve horizontal room for thick outline
+      const strokePad = 6;
       const widths = chunkWords.map((w, i) => {
         ctx.font = `700 ${i === chunkActiveIdx ? activeSize : fontSize}px ${fontFamily}`;
         return ctx.measureText(w).width + strokePad;
@@ -853,7 +1070,6 @@ export const renderMotionSceneFrame = ({
     };
 
     let layout = measureChunk(baseFontSize);
-    // Auto-scale down smoothly if a chunk has long Portuguese words
     while (layout.total > maxAllowedWidth && baseFontSize > 20) {
       baseFontSize -= 2;
       layout = measureChunk(baseFontSize);
@@ -869,9 +1085,8 @@ export const renderMotionSceneFrame = ({
       ctx.textBaseline = 'middle';
       ctx.lineJoin = 'round';
       ctx.miterLimit = 2;
-      
+
       if (isWordActive) {
-        // Active word: Gold yellow highlight with clean thick rounded outline
         ctx.font = `700 ${layout.activeSize}px ${fontFamily}`;
         ctx.strokeStyle = '#000000';
         ctx.lineWidth = Math.max(6, Math.round(layout.activeSize * 0.22));
@@ -882,7 +1097,6 @@ export const renderMotionSceneFrame = ({
         ctx.fillStyle = '#FFD700';
         ctx.fillText(word, wordCenterX, subY - 4);
       } else {
-        // Inactive words: Crisp white with clean dark border
         ctx.font = `700 ${baseFontSize}px ${fontFamily}`;
         ctx.strokeStyle = '#000000';
         ctx.lineWidth = Math.max(5, Math.round(baseFontSize * 0.2));
@@ -891,15 +1105,13 @@ export const renderMotionSceneFrame = ({
         ctx.fillStyle = '#FFFFFF';
         ctx.fillText(word, wordCenterX, subY);
       }
-      
+
       ctx.restore();
       currentX += layout.widths[i] + layout.wordGap;
     });
 
     ctx.restore();
-
   } else {
-    // MODO CLÁSSICO DE LEGENDA MULTI-LINHA
     ctx.save();
     const subFontSize = isPortrait ? 30 : 30;
     ctx.font = `700 ${subFontSize}px "Fredoka", "Arial Rounded MT Bold", "Segoe UI", sans-serif`;
@@ -927,7 +1139,7 @@ export const renderMotionSceneFrame = ({
     }
     lines.push(currentLine.trim());
 
-    const startY = height - (isPortrait ? 190 : 110);
+    const startY = height - (isPortrait ? 185 : 108);
     const lineSpacing = isPortrait ? 42 : 38;
 
     lines.slice(0, isPortrait ? 4 : 3).forEach((line, lineIdx) => {
@@ -944,12 +1156,14 @@ export const renderMotionSceneFrame = ({
  */
 export const getPreferredVideoMimeType = (): string => {
   const types = [
-    'video/mp4;codecs=avc1',
-    'video/mp4',
+    // Prefer real WebM containers with Opus audio for universal sync & browser support
     'video/webm;codecs=vp9,opus',
     'video/webm;codecs=vp8,opus',
-    'video/webm;codecs=h264',
+    'video/webm;codecs=opus',
     'video/webm',
+    // Fallback to true MP4 (H.264 + AAC) only when WebM isn't supported
+    'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+    'video/mp4',
   ];
   for (const type of types) {
     if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(type)) {
@@ -957,4 +1171,13 @@ export const getPreferredVideoMimeType = (): string => {
     }
   }
   return 'video/webm';
+};
+
+export const getFileExtensionForMimeType = (mimeType?: string): 'mp4' | 'webm' => {
+  if (mimeType && mimeType.toLowerCase().includes('mp4')) return 'mp4';
+  return 'webm';
+};
+
+export const getVideoFormatLabel = (mimeType?: string): string => {
+  return `.${getFileExtensionForMimeType(mimeType).toUpperCase()}`;
 };

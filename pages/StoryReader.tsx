@@ -6,11 +6,27 @@ import { Story } from '../types';
 import { useAuth } from '../context/AuthContext';
 import Card from '../components/ui/Card';
 import Button from '../components/ui/Button';
-import { generateSpeech, generateChapterIllustration, generateYoutubePromo, generateYoutubeThumbnailImage } from '../services/geminiService';
+import {
+  generateSpeech,
+  generateDialogueTurnAudio,
+  generateChapterIllustration,
+  generateYoutubePromo,
+  generateYoutubeThumbnailImage,
+} from '../services/geminiService';
+import {
+  ROLE_EMOJI_MAP,
+  ROLE_LABEL_MAP,
+  accumulateUsage,
+} from '../services/storyDirectionConfig';
 import { videoService } from '../services/videoService';
 import AudioPlayer from '../components/AudioPlayer';
 import { dbService } from '../services/dbService';
 import { CinemaPlayer } from '../components/CinemaPlayer';
+import {
+  extractRawPCMBytes,
+  buildWavBlobFromPCMChunks,
+  triggerSafeBlobDownload,
+} from '../services/audioUtils';
 
 const StoryReader: React.FC = () => {
   const { id } = useParams();
@@ -46,12 +62,17 @@ const StoryReader: React.FC = () => {
 
   // VOICE CONFIGURATION
   const [selectedVoice, setSelectedVoice] = useState<string>('Kore');
+  const [generatingTurnId, setGeneratingTurnId] = useState<string | null>(null);
+  const [showUsagePanel, setShowUsagePanel] = useState(false);
   const VOICE_OPTIONS = [
     { value: 'Kore', label: '👧 Kore (Feminina Suave)' },
-    { value: 'Aoede', label: '👩 Aoede (Feminina Clara)' },
+    { value: 'Aoede', label: '👩 Aoede (Feminina Doce)' },
     { value: 'Puck', label: '👦 Puck (Masculina Jovem)' },
     { value: 'Charon', label: '👨 Charon (Masculina Suave)' },
-    { value: 'Fenrir', label: '🦁 Fenrir (Masculina Forte)' }
+    { value: 'Fenrir', label: '🦁 Fenrir (Masculina Forte)' },
+    { value: 'Zephyr', label: '✨ Zephyr (Expressiva)' },
+    { value: 'Leda', label: '🌸 Leda (Delicada)' },
+    { value: 'Orus', label: '🎙️ Orus (Narrador)' }
   ];
 
   const isAdmin = user && (
@@ -500,8 +521,12 @@ const StoryReader: React.FC = () => {
                 
                 const updatedChapters = [...story.chapters];
                 updatedChapters[activeChapterIndex] = { ...chapter, generatedImage: imageUrl };
+                const mode = story.direction ? 'cinematic' : 'legacy';
+                const updatedUsage = accumulateUsage(story.usageMetrics, mode, {
+                  imageCalls: 1,
+                });
                 
-                const updatedStory = { ...story, chapters: updatedChapters };
+                const updatedStory = { ...story, chapters: updatedChapters, usageMetrics: updatedUsage };
                 setStory(updatedStory);
                 updateStoryInDB(updatedStory);
             } catch (e) {
@@ -513,9 +538,122 @@ const StoryReader: React.FC = () => {
     }
   }, [activeChapterIndex, story?.id]);
 
+  const handleGenerateTurnAudio = async (turnIndex: number) => {
+    if (!story || !story.chapters) return;
+    const chap = story.chapters[activeChapterIndex];
+    if (!chap.dialogueTurns || !chap.dialogueTurns[turnIndex]) return;
+    const turn = chap.dialogueTurns[turnIndex];
+    if (turn.generatedAudio) return;
+
+    setGeneratingTurnId(turn.id);
+    try {
+      const fallbackVoice =
+        turn.speakerType === 'narrator'
+          ? story.narratorVoiceName || 'Orus'
+          : story.direction?.characterDirections.find((d) => d.avatarId === turn.avatarId)?.voiceName ||
+            selectedVoice ||
+            'Kore';
+      const res = await generateDialogueTurnAudio(
+        { ...turn, voiceName: turn.voiceName || fallbackVoice },
+        fallbackVoice
+      );
+      const updatedChapters = story.chapters.map((c, idx) => {
+        if (idx !== activeChapterIndex) return c;
+        const turns = (c.dialogueTurns || []).map((t, ti) =>
+          ti === turnIndex ? { ...t, voiceName: t.voiceName || fallbackVoice, generatedAudio: res.audioBase64 } : t
+        );
+        return { ...c, dialogueTurns: turns };
+      });
+      const updatedUsage = accumulateUsage(story.usageMetrics, 'cinematic', {
+        ttsModel: res.model,
+        ttsCalls: 1,
+        ttsChars: res.chars,
+        ttsInputTokens: res.inputTokens,
+        ttsOutputTokens: res.outputTokens,
+      });
+      const updatedStory = { ...story, chapters: updatedChapters, usageMetrics: updatedUsage };
+      setStory(updatedStory);
+      await updateStoryInDB(updatedStory);
+    } catch (error: any) {
+      console.error(error);
+      alert(`Erro ao dublar fala de ${turn.speakerName}: ${error.message || 'Falha na conexão com IA'}`);
+    } finally {
+      setGeneratingTurnId(null);
+    }
+  };
+
+  const handleGenerateAllChapterTurnAudios = async () => {
+    if (!story || !story.chapters) return;
+    const chap = story.chapters[activeChapterIndex];
+    if (!chap.dialogueTurns || chap.dialogueTurns.length === 0) return;
+
+    setGeneratingAudio(true);
+    let currentStory: Story = {
+      ...story,
+      chapters: story.chapters.map((c) => ({
+        ...c,
+        dialogueTurns: c.dialogueTurns ? c.dialogueTurns.map((t) => ({ ...t })) : undefined,
+      })),
+    };
+    let usage = currentStory.usageMetrics;
+    let updatedAny = false;
+
+    try {
+      const targetTurns = currentStory.chapters[activeChapterIndex].dialogueTurns || [];
+      for (let i = 0; i < targetTurns.length; i++) {
+        const turn = targetTurns[i];
+        if (turn.generatedAudio) continue;
+        setGeneratingTurnId(turn.id);
+        const fallbackVoice =
+          turn.speakerType === 'narrator'
+            ? currentStory.narratorVoiceName || 'Orus'
+            : currentStory.direction?.characterDirections.find((d) => d.avatarId === turn.avatarId)?.voiceName ||
+              selectedVoice ||
+              'Kore';
+        const res = await generateDialogueTurnAudio(
+          { ...turn, voiceName: turn.voiceName || fallbackVoice },
+          fallbackVoice
+        );
+        targetTurns[i] = {
+          ...turn,
+          voiceName: turn.voiceName || fallbackVoice,
+          generatedAudio: res.audioBase64,
+        };
+        usage = accumulateUsage(usage, 'cinematic', {
+          ttsModel: res.model,
+          ttsCalls: 1,
+          ttsChars: res.chars,
+          ttsInputTokens: res.inputTokens,
+          ttsOutputTokens: res.outputTokens,
+        });
+        updatedAny = true;
+
+        if (i < targetTurns.length - 1) {
+          await new Promise((r) => window.setTimeout(r, 220));
+        }
+      }
+    } catch (error: any) {
+      console.error(error);
+      alert(`Erro ao dublar falas: ${error.message || 'Falha na conexão com IA'}`);
+    } finally {
+      // Always persist already-generated (and billed) clips even if a later turn fails
+      if (updatedAny) {
+        currentStory = { ...currentStory, usageMetrics: usage };
+        setStory(currentStory);
+        await updateStoryInDB(currentStory);
+      }
+      setGeneratingTurnId(null);
+      setGeneratingAudio(false);
+    }
+  };
+
   const handleGenerateAudio = async () => {
     if (!story || !story.chapters) return;
     const currentChapter = story.chapters[activeChapterIndex];
+    if (currentChapter.dialogueTurns && currentChapter.dialogueTurns.length > 0) {
+      await handleGenerateAllChapterTurnAudios();
+      return;
+    }
     if (currentChapter.generatedAudio) return;
     
     setGeneratingAudio(true);
@@ -523,7 +661,11 @@ const StoryReader: React.FC = () => {
       const audioBase64 = await generateSpeech(currentChapter.text, selectedVoice);
       const updatedChapters = [...story.chapters];
       updatedChapters[activeChapterIndex] = { ...currentChapter, generatedAudio: audioBase64 };
-      const updatedStory = { ...story, chapters: updatedChapters };
+      const updatedUsage = accumulateUsage(story.usageMetrics, 'legacy', {
+        ttsCalls: 1,
+        ttsChars: currentChapter.text.length,
+      });
+      const updatedStory = { ...story, chapters: updatedChapters, usageMetrics: updatedUsage };
       setStory(updatedStory);
       updateStoryInDB(updatedStory);
     } catch (error: any) {
@@ -642,88 +784,100 @@ const StoryReader: React.FC = () => {
 
   // --- DOWNLOAD FUNCIONALITIES ---
 
-  const decodeBase64ToBytes = (base64: string): Uint8Array => {
-      const binaryString = atob(base64);
-      const len = binaryString.length;
-      const bytes = new Uint8Array(len);
-      for (let i = 0; i < len; i++) {
-          bytes[i] = binaryString.charCodeAt(i);
-      }
-      return bytes;
-  };
-
   const downloadFullAudio = async () => {
     if (!story || !story.chapters) return;
 
     setProcessingDownload(true);
+    let storyCopy: Story = {
+      ...story,
+      chapters: story.chapters.map((c) => ({
+        ...c,
+        dialogueTurns: c.dialogueTurns ? c.dialogueTurns.map((t) => ({ ...t })) : undefined,
+      })),
+    };
+    let usage = storyCopy.usageMetrics;
+    let updatedAny = false;
+
     try {
-        const audioBuffers: Uint8Array[] = [];
-        let totalLength = 0;
+      const audioBuffers: Uint8Array[] = [];
+      const silenceGap = new Uint8Array(Math.floor(24000 * 0.28) * 2); // 0.28s silence @ 24kHz 16-bit mono
+      let sampleRate = 24000;
 
-        // 1. Gather all audio
-        for (const chapter of story.chapters) {
-            if (!chapter.generatedAudio) {
-                alert("Alguns capítulos ainda não têm áudio. Gerando agora...");
-                const newAudio = await generateSpeech(chapter.text, story.voiceName || 'Puck');
-                chapter.generatedAudio = newAudio;
+      for (const chapter of storyCopy.chapters) {
+        if (chapter.dialogueTurns && chapter.dialogueTurns.length > 0) {
+          for (let ti = 0; ti < chapter.dialogueTurns.length; ti++) {
+            const turn = chapter.dialogueTurns[ti];
+            if (!turn.generatedAudio) {
+              const fallbackVoice =
+                turn.speakerType === 'narrator'
+                  ? storyCopy.narratorVoiceName || 'Orus'
+                  : storyCopy.direction?.characterDirections.find((d) => d.avatarId === turn.avatarId)?.voiceName ||
+                    storyCopy.voiceName ||
+                    'Kore';
+              const res = await generateDialogueTurnAudio(
+                { ...turn, voiceName: turn.voiceName || fallbackVoice },
+                fallbackVoice
+              );
+              turn.generatedAudio = res.audioBase64;
+              turn.voiceName = turn.voiceName || fallbackVoice;
+              usage = accumulateUsage(usage, 'cinematic', {
+                ttsModel: res.model,
+                ttsCalls: 1,
+                ttsChars: res.chars,
+                ttsInputTokens: res.inputTokens,
+                ttsOutputTokens: res.outputTokens,
+              });
+              updatedAny = true;
+              await new Promise((r) => window.setTimeout(r, 220));
             }
-            const bytes = decodeBase64ToBytes(chapter.generatedAudio!);
-            audioBuffers.push(bytes);
-            totalLength += bytes.length;
-        }
-
-        // 2. Concatenate raw PCM
-        const mergedBuffer = new Uint8Array(totalLength);
-        let offset = 0;
-        for (const buffer of audioBuffers) {
-            mergedBuffer.set(buffer, offset);
-            offset += buffer.length;
-        }
-
-        // 3. Create WAV Header
-        const wavHeader = new ArrayBuffer(44);
-        const view = new DataView(wavHeader);
-        const writeString = (offset: number, string: string) => {
-            for (let i = 0; i < string.length; i++) {
-                view.setUint8(offset + i, string.charCodeAt(i));
+            const extracted = extractRawPCMBytes(turn.generatedAudio!, 24000);
+            if (extracted.bytes.length < 2) {
+              throw new Error(`Áudio inválido na fala de ${turn.speakerName}.`);
             }
-        };
+            sampleRate = extracted.sampleRate;
+            audioBuffers.push(extracted.bytes);
+            audioBuffers.push(silenceGap);
+          }
+        } else {
+          if (!chapter.generatedAudio) {
+            const newAudio = await generateSpeech(chapter.text, storyCopy.voiceName || 'Puck');
+            chapter.generatedAudio = newAudio;
+            usage = accumulateUsage(usage, 'legacy', {
+              ttsCalls: 1,
+              ttsChars: chapter.text.length,
+            });
+            updatedAny = true;
+            await new Promise((r) => window.setTimeout(r, 220));
+          }
+          const extracted = extractRawPCMBytes(chapter.generatedAudio!, 24000);
+          if (extracted.bytes.length < 2) {
+            throw new Error(`Áudio inválido na cena "${chapter.title}".`);
+          }
+          sampleRate = extracted.sampleRate;
+          audioBuffers.push(extracted.bytes);
+          audioBuffers.push(silenceGap);
+        }
+      }
 
-        const sampleRate = 24000;
-        const numChannels = 1;
-        const bitsPerSample = 16;
-        const fileSize = 36 + mergedBuffer.length;
+      if (audioBuffers.length === 0) {
+        throw new Error('Nenhum áudio encontrado para exportar.');
+      }
 
-        writeString(0, 'RIFF');
-        view.setUint32(4, fileSize, true);
-        writeString(8, 'WAVE');
-        writeString(12, 'fmt ');
-        view.setUint32(16, 16, true);
-        view.setUint16(20, 1, true);
-        view.setUint16(22, numChannels, true);
-        view.setUint32(24, sampleRate, true);
-        view.setUint32(28, sampleRate * numChannels * (bitsPerSample / 8), true);
-        view.setUint16(32, numChannels * (bitsPerSample / 8), true);
-        view.setUint16(34, bitsPerSample, true);
-        writeString(36, 'data');
-        view.setUint32(40, mergedBuffer.length, true);
-
-        // 4. Download
-        const blob = new Blob([wavHeader, mergedBuffer], { type: 'audio/wav' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `CineastaKids_${story.title.replace(/\s+/g, '_')}_AudioCompleto.wav`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
-
-    } catch (e) {
-        console.error("Erro ao gerar áudio completo:", e);
-        alert("Erro ao criar o áudio completo.");
+      const blob = buildWavBlobFromPCMChunks(audioBuffers, sampleRate);
+      triggerSafeBlobDownload(
+        blob,
+        `CineastaKids_${story.title.replace(/[^a-zA-Z0-9_-]/g, '_')}_AudioCompleto.wav`
+      );
+    } catch (e: any) {
+      console.error('Erro ao gerar áudio completo:', e);
+      alert(`Erro ao criar o áudio completo: ${e?.message || 'tente novamente em instantes.'}`);
     } finally {
-        setProcessingDownload(false);
+      if (updatedAny) {
+        storyCopy = { ...storyCopy, usageMetrics: usage };
+        setStory(storyCopy);
+        await updateStoryInDB(storyCopy);
+      }
+      setProcessingDownload(false);
     }
   };
 
@@ -1011,60 +1165,197 @@ const StoryReader: React.FC = () => {
                     </div>
 
                     <div className="flex-grow">
-                        <h2 className="font-heading text-3xl mb-4 text-black">{currentChapter.title}</h2>
-                        <div className="font-sans text-xl md:text-2xl text-gray-800 leading-loose mb-8">
-                            {currentChapter.text.split('\n').map((p, i) => <p key={i} className="mb-4">{p}</p>)}
+                        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                          <h2 className="font-heading text-3xl text-black">{currentChapter.title}</h2>
+                          {story.direction && (
+                            <span className="text-xs font-bold bg-cartoon-yellow text-black border-2 border-black px-3 py-1 rounded-full">
+                              {story.direction.narrativeFormat === 'dialogue'
+                                ? '💬 Só Diálogos'
+                                : story.direction.narrativeFormat === 'narration_with_dialogue'
+                                ? '📖 Narração + Diálogos'
+                                : '🎬 Narrativa Mista'}
+                              {' • '}
+                              {story.direction.ageRange} anos
+                            </span>
+                          )}
                         </div>
+
+                        {currentChapter.visualAction && (
+                          <div className="mb-4 px-3 py-2 rounded-xl bg-slate-100 border-2 border-black/15 text-xs md:text-sm font-bold text-slate-700">
+                            🎥 Ação da cena: {currentChapter.visualAction}
+                          </div>
+                        )}
+
+                        {currentChapter.dialogueTurns && currentChapter.dialogueTurns.length > 0 ? (
+                          <div className="space-y-3 mb-8">
+                            {currentChapter.dialogueTurns.map((turn, tIdx) => {
+                              const isNarrator = turn.speakerType === 'narrator';
+                              const charObj = !isNarrator
+                                ? story.characters.find((c) => c.id === turn.avatarId)
+                                : undefined;
+                              const isTurnLoading = generatingTurnId === turn.id;
+                              return (
+                                <div
+                                  key={turn.id || tIdx}
+                                  className={`p-3.5 md:p-4 rounded-2xl border-3 border-black shadow-doodle flex flex-col gap-2 ${
+                                    isNarrator ? 'bg-slate-100' : 'bg-cartoon-cream'
+                                  }`}
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="flex items-center gap-2.5">
+                                      {charObj?.imageUrl ? (
+                                        <img
+                                          src={charObj.imageUrl}
+                                          alt={turn.speakerName}
+                                          className="w-10 h-10 rounded-full object-cover border-2 border-black"
+                                        />
+                                      ) : (
+                                        <div className="w-10 h-10 rounded-full bg-slate-800 text-white border-2 border-black flex items-center justify-center text-lg">
+                                          {isNarrator ? '📖' : '🎭'}
+                                        </div>
+                                      )}
+                                      <div>
+                                        <div className="font-heading text-sm md:text-base text-black flex items-center gap-1.5">
+                                          <span>{turn.speakerName}</span>
+                                          {turn.role && (
+                                            <span className="text-[10px] font-sans font-bold bg-white border border-black px-2 py-0.5 rounded-full">
+                                              {ROLE_EMOJI_MAP[turn.role]} {ROLE_LABEL_MAP[turn.role]}
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div className="text-[11px] font-bold text-gray-600">
+                                          {turn.emotion ? `Tom: ${turn.emotion}` : ''}
+                                          {turn.voiceName ? ` • Voz: ${turn.voiceName}` : ''}
+                                        </div>
+                                      </div>
+                                    </div>
+
+                                    <div>
+                                      {turn.generatedAudio ? (
+                                        <AudioPlayer base64Audio={turn.generatedAudio} />
+                                      ) : (
+                                        <Button
+                                          size="sm"
+                                          variant="secondary"
+                                          onClick={() => handleGenerateTurnAudio(tIdx)}
+                                          disabled={generatingTurnId !== null || generatingAudio}
+                                          loading={isTurnLoading}
+                                        >
+                                          🔊 Gerar fala
+                                        </Button>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  <p className="font-sans text-lg md:text-xl text-gray-900 leading-relaxed pl-1">
+                                    {isNarrator ? turn.text : `“${turn.text}”`}
+                                  </p>
+
+                                  {turn.visualAction && (
+                                    <div className="text-[11px] text-gray-500 italic pl-1">
+                                      Cena: {turn.visualAction}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <div className="font-sans text-xl md:text-2xl text-gray-800 leading-loose mb-8">
+                            {currentChapter.text.split('\n').map((p, i) => <p key={i} className="mb-4">{p}</p>)}
+                          </div>
+                        )}
                     </div>
 
+                    {/* Optional Compact Measured Usage Panel */}
+                    {story.usageMetrics && (
+                      <div className="mb-4 border-2 border-black/15 rounded-xl bg-slate-50 px-3 py-2 text-xs text-slate-700">
+                        <button
+                          type="button"
+                          onClick={() => setShowUsagePanel((v) => !v)}
+                          className="w-full flex items-center justify-between font-bold text-left"
+                        >
+                          <span>
+                            📊 Uso medido da história ({story.usageMetrics.mode === 'cinematic' ? 'Multi-personagem' : 'Legado'})
+                          </span>
+                          <span>{showUsagePanel ? '▲' : '▼'}</span>
+                        </button>
+                        {showUsagePanel && (
+                          <div className="mt-2 grid grid-cols-2 md:grid-cols-4 gap-2 pt-2 border-t border-black/10">
+                            <div><strong>Texto:</strong> {story.usageMetrics.textCalls} chamada(s) ({story.usageMetrics.textInputTokens} in / {story.usageMetrics.textOutputTokens} out tokens)</div>
+                            <div><strong>Imagens:</strong> {story.usageMetrics.imageCalls} chamada(s)</div>
+                            <div><strong>TTS (Vozes):</strong> {story.usageMetrics.ttsCalls} chamada(s) ({story.usageMetrics.ttsChars} caracteres)</div>
+                            <div><strong>Estimativa*:</strong> US$ {story.usageMetrics.estimatedCostUsd.toFixed(4)}</div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
                     <div className="border-t-4 border-gray-100 border-dashed pt-6 flex flex-col gap-4">
-                        <div className="flex flex-wrap items-center gap-3 bg-slate-50 p-3 rounded-2xl border-2 border-black/10">
-                            <label className="font-comic font-bold text-sm text-gray-700 flex items-center gap-1">
-                                <span>🗣️</span> Voz do Narrador:
-                            </label>
-                            <select 
-                                value={selectedVoice}
-                                onChange={async (e) => {
-                                    const newVoice = e.target.value;
-                                    setSelectedVoice(newVoice);
-                                    if (story) {
-                                        const updatedStory = { ...story, voiceName: newVoice };
-                                        setStory(updatedStory);
-                                        await dbService.updateStory(user!.id, updatedStory);
-                                    }
-                                }}
-                                className="p-2 border-2 border-black rounded-lg bg-white font-sans text-sm font-bold cursor-pointer"
-                            >
-                                {VOICE_OPTIONS.map(v => (
-                                    <option key={v.value} value={v.value}>{v.label}</option>
-                                ))}
-                            </select>
-                            
-                            {currentChapter.generatedAudio && (
-                                <button
-                                    onClick={async () => {
-                                        if (confirm("Deseja regerar a narração deste capítulo com a nova voz selecionada?")) {
-                                            const updatedChapters = [...story.chapters];
-                                            updatedChapters[activeChapterIndex] = { ...currentChapter, generatedAudio: undefined };
-                                            const updatedStory = { ...story, chapters: updatedChapters };
-                                            setStory(updatedStory);
-                                            await dbService.updateStory(user!.id, updatedStory);
-                                            // Auto-trigger generation
-                                            setTimeout(() => {
-                                                handleGenerateAudio();
-                                            }, 100);
-                                        }
-                                    }}
-                                    className="text-xs bg-cartoon-pink hover:bg-pink-600 text-white font-bold px-3 py-1.5 rounded-lg border-2 border-black shadow-doodle"
-                                >
-                                    🔄 Trocar Voz / Regerar Capítulo
-                                </button>
-                            )}
-                        </div>
+                        {!(currentChapter.dialogueTurns && currentChapter.dialogueTurns.length > 0) && (
+                          <div className="flex flex-wrap items-center gap-3 bg-slate-50 p-3 rounded-2xl border-2 border-black/10">
+                              <label className="font-comic font-bold text-sm text-gray-700 flex items-center gap-1">
+                                  <span>🗣️</span> Voz do Narrador:
+                              </label>
+                              <select 
+                                  value={selectedVoice}
+                                  onChange={async (e) => {
+                                      const newVoice = e.target.value;
+                                      setSelectedVoice(newVoice);
+                                      if (story) {
+                                          const updatedStory = { ...story, voiceName: newVoice };
+                                          setStory(updatedStory);
+                                          await dbService.updateStory(user!.id, updatedStory);
+                                      }
+                                  }}
+                                  className="p-2 border-2 border-black rounded-lg bg-white font-sans text-sm font-bold cursor-pointer"
+                              >
+                                  {VOICE_OPTIONS.map(v => (
+                                      <option key={v.value} value={v.value}>{v.label}</option>
+                                  ))}
+                              </select>
+                              
+                              {currentChapter.generatedAudio && (
+                                  <button
+                                      onClick={async () => {
+                                          if (confirm("Deseja regerar a narração deste capítulo com a nova voz selecionada?")) {
+                                              const updatedChapters = [...story.chapters];
+                                              updatedChapters[activeChapterIndex] = { ...currentChapter, generatedAudio: undefined };
+                                              const updatedStory = { ...story, chapters: updatedChapters };
+                                              setStory(updatedStory);
+                                              await dbService.updateStory(user!.id, updatedStory);
+                                              setTimeout(() => {
+                                                  handleGenerateAudio();
+                                              }, 100);
+                                          }
+                                      }}
+                                      className="text-xs bg-cartoon-pink hover:bg-pink-600 text-white font-bold px-3 py-1.5 rounded-lg border-2 border-black shadow-doodle"
+                                  >
+                                      🔄 Trocar Voz / Regerar Capítulo
+                                  </button>
+                              )}
+                          </div>
+                        )}
 
                         <div className="flex flex-col md:flex-row items-center justify-between gap-4">
                             <div className="w-full md:w-auto">
-                                {currentChapter.generatedAudio ? (
+                                {currentChapter.dialogueTurns && currentChapter.dialogueTurns.length > 0 ? (
+                                    <Button
+                                      onClick={handleGenerateAllChapterTurnAudios}
+                                      disabled={
+                                        generatingAudio ||
+                                        generatingTurnId !== null ||
+                                        currentChapter.dialogueTurns.every((t) => Boolean(t.generatedAudio))
+                                      }
+                                      variant="secondary"
+                                      size="sm"
+                                      loading={generatingAudio}
+                                    >
+                                      {currentChapter.dialogueTurns.every((t) => Boolean(t.generatedAudio))
+                                        ? '✅ Todas as falas desta cena estão dubladas!'
+                                        : '🎙️ Dublar Falas desta Cena'}
+                                    </Button>
+                                ) : currentChapter.generatedAudio ? (
                                     <AudioPlayer base64Audio={currentChapter.generatedAudio} />
                                 ) : (
                                     <Button onClick={handleGenerateAudio} disabled={generatingAudio} variant="secondary" size="sm" loading={generatingAudio}>🔊 Narrar Capítulo ({VOICE_OPTIONS.find(v => v.value === selectedVoice)?.label.split(' ')[1] || 'Kore'})</Button>

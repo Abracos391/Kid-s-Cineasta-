@@ -58,6 +58,76 @@ export interface LivingSceneConfig {
   titleAnimation?: 'cineasta_kids_gold_pop' | 'none' | 'sparkle_fade';
 }
 
+export type CharacterRole =
+  | 'protagonist'
+  | 'coprotagonist'
+  | 'ally'
+  | 'mentor'
+  | 'antagonist'
+  | 'cameo';
+
+export type NarrativeFormat =
+  | 'dialogue'
+  | 'narration_with_dialogue'
+  | 'mixed';
+
+export type StoryGenre =
+  | 'adventure'
+  | 'comedy'
+  | 'fantasy'
+  | 'mystery'
+  | 'scifi'
+  | 'educational'
+  | 'adventure_comedy';
+
+export interface CharacterDirection {
+  avatarId: string;
+  role: CharacterRole;
+  voiceName: string;
+  personalityNote?: string;
+}
+
+export interface StoryDirectionConfig {
+  ageRange: string;
+  goal: string;
+  customGoal?: string;
+  genre: StoryGenre;
+  narrativeFormat: NarrativeFormat;
+  characterDirections: CharacterDirection[];
+}
+
+export interface DialogueTurn {
+  id: string;
+  speakerType: 'narrator' | 'character';
+  avatarId?: string;
+  speakerName: string;
+  role?: CharacterRole;
+  emotion?: string;
+  text: string;
+  visualAction?: string;
+  voiceName?: string;
+  generatedAudio?: string;
+  durationMs?: number;
+}
+
+export interface StoryUsageMetrics {
+  mode: 'legacy' | 'cinematic';
+  textModel: string;
+  imageModel: string;
+  ttsModel: string;
+  textCalls: number;
+  textInputTokens: number;
+  textOutputTokens: number;
+  imageCalls: number;
+  ttsCalls: number;
+  ttsChars: number;
+  ttsInputTokens: number;
+  ttsOutputTokens: number;
+  estimatedCostUsd: number;
+  measuredAt: number;
+  notes?: string;
+}
+
 export interface StoryChapter {
   title: string;
   text: string;
@@ -66,6 +136,9 @@ export interface StoryChapter {
   generatedAudio?: string; 
   lumaVideoUrl?: string; 
   livingScene?: LivingSceneConfig;
+  dialogueTurns?: DialogueTurn[];
+  presentAvatarIds?: string[];
+  visualAction?: string;
 }
 
 export interface YoutubePromo {
@@ -87,7 +160,10 @@ export interface Story {
   isPremium?: boolean;
   isEducational?: boolean; 
   voiceName?: string;
+  narratorVoiceName?: string;
   style?: 'kids' | 'dynamic' | 'musical' | 'youtube';
+  direction?: StoryDirectionConfig;
+  usageMetrics?: StoryUsageMetrics;
   
   educationalGoal?: string;
   bnccCode?: string;

@@ -1,148 +1,115 @@
-
 import React, { useState, useRef, useEffect } from 'react';
 import Button from './ui/Button';
+import {
+  extractRawPCMBytes,
+  safeDecodePCMToAudioBuffer,
+  buildWavBlobFromPCMChunks,
+  triggerSafeBlobDownload,
+} from '../services/audioUtils';
 
 interface AudioPlayerProps {
-  base64Audio: string; // Raw PCM from Gemini TTS
+  base64Audio: string; // Raw PCM (or WAV) from Gemini TTS
 }
 
 const AudioPlayer: React.FC<AudioPlayerProps> = ({ base64Audio }) => {
   const [isPlaying, setIsPlaying] = useState(false);
+  const [audioError, setAudioError] = useState<string | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
   const sourceRef = useRef<AudioBufferSourceNode | null>(null);
 
   useEffect(() => {
     return () => {
-      if (audioContextRef.current) {
-        audioContextRef.current.close();
+      if (sourceRef.current) {
+        try {
+          sourceRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+      if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
+        audioContextRef.current.close().catch(() => {});
       }
     };
   }, []);
 
-  const decode = (base64: string) => {
-    const binaryString = atob(base64);
-    const len = binaryString.length;
-    const bytes = new Uint8Array(len);
-    for (let i = 0; i < len; i++) {
-      bytes[i] = binaryString.charCodeAt(i);
-    }
-    return bytes;
-  };
-
   const playAudio = async () => {
+    setAudioError(null);
     try {
       if (isPlaying) {
-        sourceRef.current?.stop();
+        try {
+          sourceRef.current?.stop();
+        } catch {
+          // already ended
+        }
         setIsPlaying(false);
         return;
       }
 
-      // Initialize AudioContext on user interaction
-      if (!audioContextRef.current) {
-        audioContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 24000 });
+      if (!audioContextRef.current || audioContextRef.current.state === 'closed') {
+        audioContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)();
       }
       const ctx = audioContextRef.current;
-
-      // Decode
-      const audioBytes = decode(base64Audio);
-      
-      // Convert raw PCM (Int16) to AudioBuffer
-      // Note: Gemini usually returns 24kHz mono PCM Int16
-      const dataInt16 = new Int16Array(audioBytes.buffer);
-      const buffer = ctx.createBuffer(1, dataInt16.length, 24000);
-      const channelData = buffer.getChannelData(0);
-      
-      for (let i = 0; i < dataInt16.length; i++) {
-        channelData[i] = dataInt16[i] / 32768.0;
+      if (ctx.state === 'suspended') {
+        await ctx.resume();
       }
 
+      const buffer = safeDecodePCMToAudioBuffer(ctx, base64Audio, 24000);
       const source = ctx.createBufferSource();
       source.buffer = buffer;
       source.connect(ctx.destination);
       source.onended = () => setIsPlaying(false);
-      
+
       sourceRef.current = source;
       source.start();
       setIsPlaying(true);
-
     } catch (e) {
-      console.error("Audio playback failed", e);
+      console.error('Audio playback failed', e);
+      setAudioError('Não foi possível reproduzir este áudio.');
       setIsPlaying(false);
     }
   };
 
   const downloadAudio = () => {
+    setAudioError(null);
     try {
-        if (!base64Audio) {
-            alert("Áudio não disponível para download.");
-            return;
-        }
+      if (!base64Audio) {
+        setAudioError('Áudio não disponível para download.');
+        return;
+      }
 
-        // Vamos criar um link simples de download do binário WAV
-        const audioBytes = decode(base64Audio);
-        
-        // Cabeçalho WAV simples (Mono, 24kHz, 16bit)
-        const wavHeader = new ArrayBuffer(44);
-        const view = new DataView(wavHeader);
-        
-        const writeString = (offset: number, string: string) => {
-            for (let i = 0; i < string.length; i++) {
-                view.setUint8(offset + i, string.charCodeAt(i));
-            }
-        };
+      const { bytes, sampleRate } = extractRawPCMBytes(base64Audio, 24000);
+      if (bytes.length < 2) {
+        setAudioError('Áudio inválido para download.');
+        return;
+      }
 
-        const sampleRate = 24000;
-        const numChannels = 1;
-        const bitsPerSample = 16;
-        const dataLength = audioBytes.length;
-        const fileSize = 36 + dataLength;
-
-        writeString(0, 'RIFF');
-        view.setUint32(4, fileSize, true);
-        writeString(8, 'WAVE');
-        writeString(12, 'fmt ');
-        view.setUint32(16, 16, true); // Subchunk1Size (16 for PCM)
-        view.setUint16(20, 1, true); // AudioFormat (1 for PCM)
-        view.setUint16(22, numChannels, true);
-        view.setUint32(24, sampleRate, true);
-        view.setUint32(28, sampleRate * numChannels * (bitsPerSample / 8), true); // ByteRate
-        view.setUint16(32, numChannels * (bitsPerSample / 8), true); // BlockAlign
-        view.setUint16(34, bitsPerSample, true);
-        writeString(36, 'data');
-        view.setUint32(40, dataLength, true);
-
-        const blob = new Blob([wavHeader, audioBytes], { type: 'audio/wav' });
-        const url = URL.createObjectURL(blob);
-        
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `narracao_cineasta_kids_${Date.now()}.wav`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
+      const blob = buildWavBlobFromPCMChunks([bytes], sampleRate);
+      triggerSafeBlobDownload(blob, `narracao_cineasta_kids_${Date.now()}.wav`);
     } catch (e) {
-        console.error("Erro ao baixar áudio", e);
-        alert("Erro ao preparar download.");
+      console.error('Erro ao baixar áudio', e);
+      setAudioError('Erro ao preparar download do áudio.');
     }
   };
 
   return (
-    <div className="flex gap-2 flex-wrap">
+    <div className="flex flex-col gap-1">
+      <div className="flex gap-2 flex-wrap">
         <Button onClick={playAudio} size="sm" variant="secondary" className="flex items-center gap-2">
-        {isPlaying ? (
+          {isPlaying ? (
             <>
-            <span className="animate-pulse">🔊</span> Parar
+              <span className="animate-pulse">🔊</span> Parar
             </>
-        ) : (
+          ) : (
             <>
-            <span>🔈</span> Ouvir
+              <span>🔈</span> Ouvir
             </>
-        )}
+          )}
         </Button>
         <Button onClick={downloadAudio} size="sm" variant="primary" title="Baixar Áudio no formato WAV">
-            💾 Baixar Áudio
+          💾 Baixar Áudio
         </Button>
+      </div>
+      {audioError && <span className="text-[11px] font-bold text-red-600">{audioError}</span>}
     </div>
   );
 };
