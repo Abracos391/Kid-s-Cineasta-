@@ -22,6 +22,8 @@ export interface Avatar {
   id: string;
   name: string;
   imageUrl: string;
+  /** Optional pre-cut transparent full-body PNG sprite for crisp overlays and video thumbnails. */
+  spriteUrl?: string;
   description: string;
 }
 

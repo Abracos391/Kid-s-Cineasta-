@@ -6,6 +6,8 @@ import { analyzeFaceForAvatar, generateCaricatureImage } from '../services/gemin
 import { dbService } from '../services/dbService';
 import { Avatar } from '../types';
 import { useAuth } from '../context/AuthContext';
+import { preloadImageSafe } from '../services/cineastaMotionEngine';
+import { processAvatarCutout } from '../services/characterParadeEngine';
 
 const AvatarCreator: React.FC = () => {
   const navigate = useNavigate();
@@ -132,12 +134,43 @@ const AvatarCreator: React.FC = () => {
     setStep('processing');
 
     try {
-      setStatusMsg("🧐 O robô está olhando sua foto...");
-      const base64Data = preview!.split(',')[1];
-      const description = await analyzeFaceForAvatar(base64Data, name);
+      setStatusMsg("🧐 Estudando seus traços para ficar bem parecido com você...");
+      const dataUrl = preview!;
+      const mimeMatch = dataUrl.match(/^data:([^;]+);base64,/);
+      const mimeType = mimeMatch?.[1] || 'image/jpeg';
+      const base64Data = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+      const description = await analyzeFaceForAvatar(base64Data, name, mimeType);
       
-      setStatusMsg("🎨 Pintando sua caricatura 3D...");
-      const cartoonUrl = await generateCaricatureImage(description);
+      setStatusMsg("🎨 Criando sua caricatura 3D fiel à foto...");
+      const cartoonUrl = await generateCaricatureImage(description, base64Data, mimeType);
+
+      setStatusMsg("✂️ Preparando miniatura transparente para os vídeos...");
+      let spriteUrl: string | undefined;
+      try {
+        const loadedImg = await preloadImageSafe(cartoonUrl);
+        const cutout = processAvatarCutout(loadedImg);
+        if (cutout.mode === 'transparent_sprite' && cutout.canvas) {
+          const maxSpriteSide = 384;
+          const cw = cutout.canvas.width;
+          const ch = cutout.canvas.height;
+          if (cw > 0 && ch > 0) {
+            const scale = Math.min(1, maxSpriteSide / Math.max(cw, ch));
+            const outCanvas = document.createElement('canvas');
+            outCanvas.width = Math.max(1, Math.round(cw * scale));
+            outCanvas.height = Math.max(1, Math.round(ch * scale));
+            const outCtx = outCanvas.getContext('2d');
+            if (outCtx) {
+              outCtx.drawImage(cutout.canvas, 0, 0, outCanvas.width, outCanvas.height);
+              const candidateUrl = outCanvas.toDataURL('image/png');
+              if (candidateUrl.length < 450_000) {
+                spriteUrl = candidateUrl;
+              }
+            }
+          }
+        }
+      } catch (spriteErr) {
+        console.warn("Não foi possível gerar sprite transparente antecipado; usando fallback automático no player.", spriteErr);
+      }
 
       setStatusMsg("☁️ Salvando no banco de dados...");
       
@@ -145,6 +178,7 @@ const AvatarCreator: React.FC = () => {
         id: crypto.randomUUID(),
         name: name.trim(),
         imageUrl: cartoonUrl,
+        ...(spriteUrl ? { spriteUrl } : {}),
         description
       };
       
@@ -316,11 +350,11 @@ const AvatarCreator: React.FC = () => {
           {/* ESTE É O CARTÃO GRANDE COM A FOTO - O QUE VOCÊ QUERIA */}
           <div className="relative transform hover:scale-105 transition-transform duration-300 z-10">
              <Card color="white" className="p-4 rotate-2 shadow-2xl max-w-sm">
-               <div className="border-4 border-black rounded-xl overflow-hidden bg-gray-100">
+               <div className="border-4 border-black rounded-xl overflow-hidden bg-gradient-to-b from-sky-50 to-amber-50 flex items-center justify-center p-2">
                    <img 
-                      src={generatedAvatar.imageUrl} 
+                      src={generatedAvatar.spriteUrl || generatedAvatar.imageUrl} 
                       alt="Avatar gerado" 
-                      className="w-full h-auto object-cover" 
+                      className="w-full h-auto max-h-80 object-contain" 
                     />
                </div>
                <h2 className="font-heading text-4xl text-cartoon-purple text-center mt-4 mb-2 drop-shadow-sm">
@@ -329,8 +363,10 @@ const AvatarCreator: React.FC = () => {
              </Card>
           </div>
           
-          <div className="bg-white/80 backdrop-blur-sm border-2 border-black text-gray-700 px-6 py-2 rounded-full font-bold text-sm shadow-sm">
-              ✅ Personagem salvo na biblioteca
+          <div className="bg-white/90 backdrop-blur-sm border-2 border-black text-gray-800 px-6 py-2 rounded-full font-bold text-sm shadow-sm">
+              {generatedAvatar.spriteUrl
+                ? '✓ Caricatura fiel + miniatura transparente prontas'
+                : '✅ Personagem salvo na biblioteca'}
           </div>
           
           <div className="flex flex-col sm:flex-row justify-center gap-6 mt-4 w-full max-w-lg">

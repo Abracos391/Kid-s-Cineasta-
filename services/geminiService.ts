@@ -140,29 +140,38 @@ const cleanAndParseJSON = (text: string | undefined): any => {
 
 // --- SERVIÇOS EXPORTADOS ---
 
-export const analyzeFaceForAvatar = async (base64Image: string, characterName: string = ''): Promise<string> => {
+export const analyzeFaceForAvatar = async (
+  base64Image: string,
+  characterName: string = '',
+  mimeType: string = 'image/jpeg'
+): Promise<string> => {
   try {
     const response = await callServerGemini({
       model: 'gemini-3.6-flash',
       contents: {
         parts: [
-          { inlineData: { mimeType: 'image/jpeg', data: base64Image } },
-          { text: `Identify and analyze the character, animal, human, or creature shown in this photo/drawing to describe them for a highly detailed 3D animated character (Disney/Pixar style).
+          { inlineData: { mimeType, data: base64Image } },
+          { text: `Analyze the exact person, animal, or creature in this photo/drawing so an animator can create an unmistakably recognizable 3D animated caricature (Disney/Pixar style) where the subject truly feels represented.
 
 CONTEXT & HINTS:
-The user named this character: "${characterName}". Use this name as a hint to help identify the creature's species, profession, or role if it matches the visual cues in the image.
+The user named this character: "${characterName}". Use this name only as a subtle hint if it matches visual cues in the image.
 
 ANALYSIS GUIDELINES:
-1. DETECT THE SUBJECT SPECIES: Is it a bird, chick (pintinho), rooster, cow, horse, dog, dragon, robot, human child, human adult, or something else? Do not default to a human if it is clearly an animal or fantasy character. If it is an animal, explicitly describe it as that animal (e.g., "a yellow baby chick", "a friendly cow", "a funny long-necked rooster").
-2. DESCRIBE KEY VISUAL FEATURES:
-   - Body shape, posture, skin/fur/feather textures and colors.
-   - Eyes: color, size, shape, expression (e.g., big cartoon eyes, expressive and joyful).
-   - Head details: beak, snout, horns, hair, comb (crista), ears.
-   - Clothing & Accessories: description of any garments, overalls, hats, glasses, or items they are holding (like paintbrushes, paint palettes, etc.).
-3. STYLE & PERSPECTIVE: The description must be optimized for generating a polished, cinematic 3D CGI character.
-4. STRICT CONSTRAINT: Zero text, no letters, no words, no logos, no watermark, no captions, clean background without residual prompt text.
+1. DETECT THE SUBJECT: Identify whether it is a human child, human adult, senior, animal (e.g., chick, cow, dog, dragon), or fantasy creature. Do not default to human if it is clearly an animal or toy.
+2. CAPTURE DISTINCTIVE LIKENESS & REPRESENTATION DETAILS (crucial for humans!):
+   - Exact skin tone / undertone (or fur/feather colors and pattern for animals).
+   - Approximate age range and joyful natural facial expression.
+   - Face shape (round, oval, square, heart), jawline, cheeks, forehead proportions.
+   - Eyes: exact color, shape, size, spacing, eyelid shape, eyelashes.
+   - Eyebrows: thickness, arch, color, spacing.
+   - Nose shape and proportions.
+   - Mouth & smile: lip fullness, smile shape, visible teeth/gap, dimples.
+   - Hair: exact color, texture (straight, wavy, curly, tightly coiled/afro, braided, locs, buzzed, bald), length, volume, bangs, parting, hairline, hair accessories.
+   - Distinctive traits: freckles, birthmarks, beauty marks, facial hair (beard/mustache/stubble), glasses (exact frame shape, thickness, color), earrings, hearing aids, braces, hats, headwear.
+   - Clothing & outfit colors/style (plus shoes/pants inferred harmoniously if photo is cropped at chest/waist).
+3. STRICT CONSTRAINT: Zero text, no letters, no words, no logos, no watermark, no captions.
 
-Output ONLY a continuous, detailed English description, optimized to be used directly as an image generation prompt. Do NOT include any intro or conversational text.` }
+Output ONLY a continuous, vivid English visual description optimized directly for image generation. Do NOT include any intro or conversational text.` }
         ]
       }
     });
@@ -176,30 +185,85 @@ Output ONLY a continuous, detailed English description, optimized to be used dir
   }
 };
 
-export const generateCaricatureImage = async (description: string): Promise<string> => {
-  const prompt = `cute 3d disney pixar character, FULL BODY standing head-to-toe completely visible inside the frame with generous white margin around feet and head, ${description}, isolated on solid pure plain white background #FFFFFF, soft studio lighting, 4k, crisp silhouette. STRICT CONSTRAINT: Full body only (never cropped at waist or chest), no shadows on backdrop edges, absolutely ZERO text, no letters, no words, no logos, no watermark, no captions, pure visual art`;
-  
+export const generateCaricatureImage = async (
+  description: string,
+  referencePhotoBase64?: string,
+  referenceMimeType: string = 'image/jpeg'
+): Promise<string> => {
+  const likenessPrompt = referencePhotoBase64
+    ? `Create a charming, high-quality 3D Disney/Pixar-style CARICATURE of the EXACT subject shown in the attached reference photo so the person (or pet) immediately recognizes themselves and feels warmly represented!
+
+STRICT LIKENESS PRESERVATION:
+- Faithfully preserve the subject's REAL skin tone/undertone (or fur/feather colors), face shape, cheek fullness, eye shape/color, eyebrow thickness/shape, nose shape, smile/dimples/teeth, age range, and expression.
+- Faithfully preserve their EXACT hairstyle, hair texture (straight, wavy, curly, coily, braids, locs, bald), hair color, parting, and length.
+- Keep ALL distinctive traits visible in the reference photo: glasses (same frame shape & color), facial hair, freckles, beauty marks, earrings, headwear, and clothing style/colors.
+- Enhance gently into a lovable, expressive stylized 3D caricature (slightly bigger expressive eyes and warm smile, flattering and respectful — NEVER caricaturing harshly or changing ethnicity/age/identity).
+
+ADDITIONAL VISUAL DESCRIPTION:
+${description}
+
+FRAMING & BACKGROUND (CRITICAL):
+- FULL BODY standing pose, completely visible head-to-toe including shoes/feet, with generous pure white margin on all four sides (top, bottom, left, right).
+- If the reference photo is cropped at the shoulders or waist, naturally complete the matching outfit and shoes in full-body standing pose.
+- Isolated on a solid, flat, pure white background (#FFFFFF) with NO scenery, NO props, NO floor, NO cast shadow, NO gradient, NO border, NO text, NO letters, NO logos, NO watermark.`
+    : `cute 3d disney pixar character caricature, FULL BODY standing head-to-toe completely visible inside the frame with generous white margin around feet and head, ${description}, isolated on solid flat pure plain white background #FFFFFF, soft studio lighting, 4k, crisp silhouette. STRICT CONSTRAINT: Full body only (never cropped at waist or chest), no scenery, no floor, no cast shadows on backdrop edges, absolutely ZERO text, no letters, no words, no logos, no watermark, no captions, pure visual art`;
+
+  const extractImageData = (response: any): string | null => {
+    for (const part of response.candidates?.[0]?.content?.parts || []) {
+      if (part.inlineData?.data) {
+        const mime = part.inlineData.mimeType || 'image/png';
+        return `data:${mime};base64,${part.inlineData.data}`;
+      }
+    }
+    return null;
+  };
+
+  // Primary path: pass the ACTUAL reference photo inline so likeness is authentic!
+  if (referencePhotoBase64) {
+    try {
+      const response = await callServerGemini({
+        model: 'gemini-3.1-flash-lite-image',
+        contents: [
+          {
+            parts: [
+              { inlineData: { mimeType: referenceMimeType, data: referencePhotoBase64 } },
+              { text: likenessPrompt }
+            ]
+          }
+        ],
+        config: {
+          imageConfig: {
+            aspectRatio: "1:1"
+          }
+        }
+      });
+      const imgUrl = extractImageData(response);
+      if (imgUrl) return imgUrl;
+    } catch (multimodalError) {
+      console.warn("Multimodal photo caricature fallback to description-only:", multimodalError);
+    }
+  }
+
+  // Fallback path: description-only generation
+  const textOnlyPrompt = `cute 3d disney pixar character caricature, FULL BODY standing head-to-toe completely visible inside the frame with generous white margin around feet and head, ${description}, isolated on solid flat pure plain white background #FFFFFF, soft studio lighting, 4k, crisp silhouette. STRICT CONSTRAINT: Full body only (never cropped at waist or chest), no scenery, no floor, no cast shadows on backdrop edges, absolutely ZERO text, no letters, no words, no logos, no watermark, no captions, pure visual art`;
+
   try {
     const response = await callServerGemini({
       model: 'gemini-3.1-flash-lite-image',
-      contents: [{ parts: [{ text: prompt }] }],
+      contents: [{ parts: [{ text: textOnlyPrompt }] }],
       config: {
         imageConfig: {
           aspectRatio: "1:1"
         }
       }
     });
-
-    for (const part of response.candidates?.[0]?.content?.parts || []) {
-      if (part.inlineData) {
-        return `data:image/png;base64,${part.inlineData.data}`;
-      }
-    }
+    const imgUrl = extractImageData(response);
+    if (imgUrl) return imgUrl;
     throw new Error("Image generation failed");
   } catch (error) {
     console.error("Gemini Image Gen failed:", error);
     const seed = Math.floor(Math.random() * 99999);
-    return `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=800&height=800&seed=${seed}&nologo=true&model=flux`;
+    return `https://image.pollinations.ai/prompt/${encodeURIComponent(textOnlyPrompt)}?width=800&height=800&seed=${seed}&nologo=true&model=flux`;
   }
 };
 

@@ -36,6 +36,7 @@ import {
   AmbientMusicBed,
 } from '../services/audioUtils';
 import { buildStoryParadePlans, processAvatarCutout } from '../services/characterParadeEngine';
+import { loadParadeLibraryCatalog, preloadParadeVehicleSprites } from '../services/paradeLibrary';
 
 interface VoiceFailureItem {
   sceneIndex: number;
@@ -217,13 +218,27 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
           preloadedLivingLayers.current.set(i, loadedLayers);
         }
       }
-      // Preload Cast Avatar Images with cached full-body transparent cutouts (zero extra API cost!)
+      // Preload 3D Parade Library catalog & vehicles used by this story
+      try {
+        await loadParadeLibraryCatalog();
+        const plannedVehicles = Array.from(
+          new Set(
+            Array.from(buildStoryParadePlans(chapters, story.theme || '').values()).map((p) => p.vehicle)
+          )
+        );
+        void preloadParadeVehicleSprites(plannedVehicles);
+      } catch (libErr) {
+        console.warn('Parade library warm-up skipped:', libErr);
+      }
+
+      // Preload Cast Avatar Images with cached full-body transparent cutouts (prefers pre-cut spriteUrl!)
       if (story.characters && story.characters.length > 0) {
         const avImgs: HTMLImageElement[] = [];
         const castItems: CastAvatarRenderItem[] = [];
         for (const char of story.characters.slice(0, 5)) {
-          if (char.imageUrl) {
-            const img = await preloadImageSafe(char.imageUrl);
+          const sourceUrl = char.spriteUrl || char.imageUrl;
+          if (sourceUrl) {
+            const img = await preloadImageSafe(sourceUrl);
             const cutout = processAvatarCutout(img);
             if (avImgs.length < 2) avImgs.push(img);
             castItems.push({ id: char.id, name: char.name, img, cutout });
@@ -848,8 +863,18 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
         throw new Error('Não foi possível inicializar o renderizador 2D.');
       }
 
-      // 3. Preload ALL scene images, living layers & pre-decode ALL AudioBuffers BEFORE recording starts
+      // 3. Preload ALL scene images, 3D parade sprites, living layers & pre-decode ALL AudioBuffers BEFORE recording starts
       setRecordStatusText('Preparando imagens e decodificando áudios em alta qualidade...');
+      try {
+        await loadParadeLibraryCatalog();
+        const exportParadePlans = buildStoryParadePlans(exportChapters, prep.story.theme || '');
+        const neededExportVehicles = Array.from(
+          new Set(Array.from(exportParadePlans.values()).map((p) => p.vehicle))
+        );
+        await preloadParadeVehicleSprites(neededExportVehicles);
+      } catch (libErr) {
+        console.warn('Export parade sprite preload fallback:', libErr);
+      }
       const sceneImages: HTMLImageElement[] = [];
       const decodedTurnBuffers: Map<string, AudioBuffer> = new Map();
       const decodedChapterBuffers: Map<number, AudioBuffer> = new Map();

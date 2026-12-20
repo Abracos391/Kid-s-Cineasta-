@@ -14,23 +14,15 @@
  */
 
 import { StoryChapter } from '../types';
+import {
+  getParadeLibraryItems,
+  getParadeLibraryItem,
+  getCachedVehicleSprite,
+  preloadParadeVehicleSprite,
+  ParadeLibraryItem,
+} from './paradeLibrary';
 
-export type ParadeVehicleId =
-  | 'skate'
-  | 'patinete'
-  | 'bicicleta'
-  | 'tartaruga'
-  | 'moto_foguete'
-  | 'nave_espacial'
-  | 'tapete_voador'
-  | 'balao'
-  | 'carrinho_corrida'
-  | 'trenzinho'
-  | 'plataforma_tech'
-  | 'palco_movel'
-  | 'nuvem_voadora'
-  | 'carrinho_sorvete'
-  | 'livro_magico'; // Narrador signature vehicle
+export type ParadeVehicleId = string; // Extensible: any ID from /public/assets/parade/library.json + 'livro_magico'
 
 export type ParadeDirection = 'ltr' | 'rtl';
 
@@ -505,15 +497,64 @@ const getContextWeights = (
   return w;
 };
 
+const getActiveCategories = (
+  theme: string,
+  speakerName: string,
+  emotion: string
+): Set<string> => {
+  const hay = `${theme} ${speakerName} ${emotion}`.toLowerCase();
+  const cats = new Set<string>();
+  if (/espaç|espac|planeta|sol|lua|estrela|plut|cometa|galáx|galax|foguete|haley|terra|alien/.test(hay)) {
+    cats.add('espaco');
+  }
+  if (/rob[oô]|tech|bot|máquin|maquin|futuro|ci[eê]ncia|laser|oficina/.test(hay)) {
+    cats.add('robo');
+  }
+  if (/animal|floresta|fazenda|bicho|natureza|campo|jardim|mar|oceano|praia/.test(hay)) {
+    cats.add('animal');
+    cats.add('natureza');
+  }
+  if (/calmo|tranquil|dormir|noite|sonho|carinh|paz/.test(hay)) {
+    cats.add('calmo');
+  }
+  if (/mágic|magic|fada|fantasia|castelo|reino|brux|princesa|príncipe|drag|unic/.test(hay)) {
+    cats.add('magia');
+    cats.add('fantasia');
+  }
+  if (/corrida|rápid|rapid|veloc|aventura|empolgad|esport/.test(hay)) {
+    cats.add('velocidade');
+    cats.add('aventura');
+  }
+  if (/festa|doce|sorvete|divertid|alegre|brincalh|coméd|comed|engraç/.test(hay)) {
+    cats.add('festa');
+  }
+  if (/escola|aula|professor|aluno|amig|parque|cidade|ônibus|onibus/.test(hay)) {
+    cats.add('escola');
+    cats.add('urbano');
+  }
+  return cats;
+};
+
+const getLibraryMeta = (id: ParadeVehicleId): { color: string; trail: ParadeTurnPlan['trailStyle'] } => {
+  const libItem = getParadeLibraryItem(id);
+  if (libItem) {
+    return { color: libItem.accentColor, trail: libItem.trailStyle };
+  }
+  return VEHICLE_ACCENTS[id] || { color: '#FFD700', trail: 'sparkles' };
+};
+
 /**
  * Generates a complete, anti-repetitive, context-aware Parade Plan for every dialogue turn
- * (and legacy chapter) in a story. Deterministic so live playback & exported video match 100%.
+ * (and legacy chapter) in a story. Automatically uses ALL items registered in `/assets/parade/library.json`
+ * (25 ready today, scalable to 50+ with zero code changes!).
  */
 export const buildStoryParadePlans = (
   chapters: StoryChapter[],
   storyTheme: string = ''
 ): Map<string, ParadeTurnPlan> => {
   const plans = new Map<string, ParadeTurnPlan>();
+  const libraryPool: ParadeLibraryItem[] = getParadeLibraryItems();
+  const has3DLibrary = libraryPool.length > 0;
   const recentVehicles: ParadeVehicleId[] = [];
   const recentDirections: ParadeDirection[] = [];
   let stepCounter = 0;
@@ -570,26 +611,42 @@ export const buildStoryParadePlans = (
         vehicle = prevPlan.vehicle;
         direction = prevPlan.direction;
       } else if (turn.speakerType === 'narrator') {
-        vehicle = 'livro_magico';
+        vehicle = getParadeLibraryItem('livro_magico_aberto') ? 'livro_magico_aberto' : 'livro_magico';
         const lastDir = recentDirections[recentDirections.length - 1];
         direction = lastDir === 'rtl' ? 'ltr' : stepCounter % 4 === 2 ? 'rtl' : 'ltr';
       } else {
         const seed = hashString(`${storyTheme}|${cIdx}|${tIdx}|${speakerId}|${turn.text.slice(0, 18)}`);
-        const contextWeights = getContextWeights(storyTheme, turn.speakerName, turn.emotion || '');
-
-        const weighted: ParadeVehicleId[] = [];
         const lastVehicle = recentVehicles[recentVehicles.length - 1];
-        const last4 = new Set(recentVehicles.slice(-4));
+        const last6 = new Set(recentVehicles.slice(-6));
+        const weighted: ParadeVehicleId[] = [];
 
-        for (const v of CHARACTER_VEHICLE_POOL) {
-          if (v === lastVehicle) continue; // NEVER repeat immediately
-          const baseWeight = last4.has(v) ? 1 : 3;
-          const bonus = contextWeights[v] || 0;
-          const total = baseWeight + bonus;
-          for (let k = 0; k < total; k++) weighted.push(v);
+        if (has3DLibrary) {
+          const activeCats = getActiveCategories(storyTheme, turn.speakerName, turn.emotion || '');
+          const candidatePool = libraryPool.filter((i) => !i.categories.includes('narrador'));
+          const effectivePool = candidatePool.length > 0 ? candidatePool : libraryPool;
+
+          for (const item of effectivePool) {
+            if (effectivePool.length > 1 && item.id === lastVehicle) continue;
+            const baseWeight = last6.has(item.id) ? 1 : 3;
+            let bonus = 0;
+            for (const cat of item.categories) {
+              if (activeCats.has(cat)) bonus += 3;
+            }
+            const total = baseWeight + bonus;
+            for (let k = 0; k < total; k++) weighted.push(item.id);
+          }
+
+          vehicle = weighted[seed % weighted.length] || effectivePool[seed % effectivePool.length].id;
+        } else {
+          const contextWeights = getContextWeights(storyTheme, turn.speakerName, turn.emotion || '');
+          for (const v of CHARACTER_VEHICLE_POOL) {
+            if (v === lastVehicle) continue;
+            const baseWeight = last6.has(v) ? 1 : 3;
+            const bonus = contextWeights[v] || 0;
+            for (let k = 0; k < baseWeight + bonus; k++) weighted.push(v);
+          }
+          vehicle = weighted[seed % weighted.length] || CHARACTER_VEHICLE_POOL[seed % CHARACTER_VEHICLE_POOL.length];
         }
-
-        vehicle = weighted[seed % weighted.length] || CHARACTER_VEHICLE_POOL[seed % CHARACTER_VEHICLE_POOL.length];
 
         const lastDir = recentDirections[recentDirections.length - 1];
         if (lastDir === 'rtl') {
@@ -602,14 +659,14 @@ export const buildStoryParadePlans = (
       if (!keepOnEnter) {
         if (turn.speakerType === 'character') {
           recentVehicles.push(vehicle);
-          if (recentVehicles.length > 6) recentVehicles.shift();
+          if (recentVehicles.length > 10) recentVehicles.shift();
         }
         recentDirections.push(direction);
         if (recentDirections.length > 3) recentDirections.shift();
         stepCounter++;
       }
 
-      const meta = VEHICLE_ACCENTS[vehicle];
+      const meta = getLibraryMeta(vehicle);
       plans.set(key, {
         turnKey: key,
         speakerType: turn.speakerType,
@@ -1707,18 +1764,13 @@ export const drawCharacterParadeLayer = ({
   const endX = turnPlan.direction === 'ltr' ? width + metrics.offMargin : -metrics.offMargin;
   const centerX = startX + (endX - startX) * laneP;
 
-  const bobY = Math.abs(Math.sin(elapsedSec * 7.2)) * (3.2 * u);
   const facingSign: 1 | -1 = turnPlan.direction === 'ltr' ? 1 : -1;
-
-  // Prepare transparent cutout (zero-cost cached per image)
   const cutout =
     turnPlan.speakerType === 'character'
       ? avatarCutout || (avatarImg ? processAvatarCutout(avatarImg) : undefined)
       : undefined;
 
   ctx.save();
-
-  // First pass: Vehicle + Trail in proportional unit coordinates (100u = charHeight)
   let mount: VehicleMountGeometry = {
     footY: -15,
     footX: 0,
@@ -1728,17 +1780,57 @@ export const drawCharacterParadeLayer = ({
     shadowHalfW: 44,
   };
 
+  // Check if this turn uses a real 3D sprite from /public/assets/parade/
+  const libItem = getParadeLibraryItem(turnPlan.vehicle);
+  const libSprite = libItem ? getCachedVehicleSprite(libItem.id) : null;
+  if (libItem && !libSprite) {
+    // Non-blocking warm-up so subsequent frames immediately upgrade from fallback to 3D sprite
+    void preloadParadeVehicleSprite(libItem.id);
+  }
+
+  const isHover = libItem ? libItem.hover : false;
+  const bobY = isHover
+    ? 6 * u + Math.sin(elapsedSec * 4.2) * (4.5 * u)
+    : Math.abs(Math.sin(elapsedSec * 7.2)) * (3.2 * u);
+
   // Soft contact shadow anchored directly below vehicle wheels/body
-  ctx.fillStyle = 'rgba(0, 0, 0, 0.44)';
+  const shadowHalfW = libItem ? Math.round((libItem.footprintRatio * 50) * u) : 48 * u;
+  ctx.fillStyle = isHover ? 'rgba(0, 0, 0, 0.28)' : 'rgba(0, 0, 0, 0.44)';
   ctx.beginPath();
-  ctx.ellipse(centerX, metrics.groundY + 2 * u, 48 * u, 5.5 * u, 0, 0, Math.PI * 2);
+  ctx.ellipse(centerX, metrics.groundY + 2 * u, shadowHalfW, 5.5 * u, 0, 0, Math.PI * 2);
   ctx.fill();
 
   ctx.save();
   ctx.translate(centerX, metrics.groundY - bobY);
   ctx.scale(facingSign * u, u);
 
-  mount = drawParadeVehicle(ctx, turnPlan.vehicle, elapsedSec);
+  if (libItem && libSprite) {
+    // Render real 3D Pixar vehicle sprite anchored flush at ground (y=0)
+    const drawW = libItem.footprintRatio * 100;
+    const drawH = drawW / libSprite.aspectRatio;
+    const drawX = -drawW / 2;
+    const drawY = -drawH;
+
+    // Gentle tilt for playful motion
+    ctx.save();
+    const vehicleTilt = isHover
+      ? Math.sin(elapsedSec * 3.1) * 0.025
+      : Math.sin(elapsedSec * 7.2) * 0.012;
+    ctx.rotate(vehicleTilt);
+    ctx.drawImage(libSprite.canvas, drawX, drawY, drawW, drawH);
+    ctx.restore();
+
+    mount = {
+      footX: (libItem.mountX - 0.5) * drawW,
+      footY: drawY + libItem.mountY * drawH,
+      frontX: drawW * 0.42,
+      standY: drawY + Math.min(0.68, libItem.mountY + 0.14) * drawH,
+      rearX: -drawW * 0.52,
+      shadowHalfW: drawW * 0.5,
+    };
+  } else {
+    mount = drawParadeVehicle(ctx, turnPlan.vehicle, elapsedSec);
+  }
   drawTrailEffects(ctx, turnPlan.trailStyle, turnPlan.accentColor, elapsedSec, mount.rearX);
 
   ctx.restore();
