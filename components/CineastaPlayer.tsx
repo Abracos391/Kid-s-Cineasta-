@@ -37,6 +37,12 @@ import {
 } from '../services/audioUtils';
 import { buildStoryParadePlans, processAvatarCutout } from '../services/characterParadeEngine';
 import { loadParadeLibraryCatalog, preloadParadeVehicleSprites } from '../services/paradeLibrary';
+import {
+  loadStoryEffectsCatalog,
+  preloadStoryEffectSprites,
+  resolveTurnEffectCues,
+} from '../services/storyEffectsLibrary';
+import { scheduleEffectSfx } from '../services/storyEffectsAudio';
 
 interface VoiceFailureItem {
   sceneIndex: number;
@@ -75,6 +81,7 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
   const [motionMode, setMotionMode] = useState<MotionMode>('premium'); // 'free' | 'premium'
   const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyle>('karaoke'); // 'karaoke' | 'clean' | 'classic'
   const [paradeEnabled, setParadeEnabled] = useState<boolean>(true); // Desfile Surpresa dos Personagens Falantes
+  const [effectsEnabled, setEffectsEnabled] = useState<boolean>(true); // Efeitos 3D sincronizados com a narração
   const isPaidPlan = user?.plan === 'premium' || user?.plan === 'enterprise';
   const [removeAppBrand, setRemoveAppBrand] = useState<boolean>(isPaidPlan);
   const hasInitializedBrandRef = useRef<boolean>(false);
@@ -229,6 +236,31 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
         void preloadParadeVehicleSprites(plannedVehicles);
       } catch (libErr) {
         console.warn('Parade library warm-up skipped:', libErr);
+      }
+
+      // Preload 3D Synchronized Effects catalog & sprites used by this story
+      try {
+        await loadStoryEffectsCatalog();
+        const neededFxIds = new Set<string>();
+        for (const ch of chapters) {
+          const turns = ch.dialogueTurns || [];
+          if (turns.length > 0) {
+            for (const t of turns) {
+              for (const cue of resolveTurnEffectCues(t, true)) {
+                neededFxIds.add(cue.id);
+              }
+            }
+          } else {
+            for (const cue of resolveTurnEffectCues(ch.text, true)) {
+              neededFxIds.add(cue.id);
+            }
+          }
+        }
+        if (neededFxIds.size > 0) {
+          void preloadStoryEffectSprites(Array.from(neededFxIds));
+        }
+      } catch (fxErr) {
+        console.warn('Effects library warm-up skipped:', fxErr);
       }
 
       // Preload Cast Avatar Images with cached full-body transparent cutouts (prefers pre-cut spriteUrl!)
@@ -734,6 +766,23 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
       : `${currentChapterIndex}:legacy`;
     const liveParadePlan = liveParadePlans.get(liveParadeKey);
 
+    const liveEffectCues = resolveTurnEffectCues(currentTurn || activeText, effectsEnabled);
+    const liveSfxTimers: number[] = [];
+    if (isPlaying && !isMuted && liveEffectCues.length > 0 && liveMusicCtxRef.current) {
+      const ctx = liveMusicCtxRef.current;
+      const estimatedSec = Math.max(1.5, itemDuration / 1000);
+      for (const cue of liveEffectCues) {
+        if (!cue.sfx || cue.sfx === 'none') continue;
+        const delayMs = Math.max(0, Math.round(cue.startRatio * estimatedSec * 1000));
+        const timerId = window.setTimeout(() => {
+          if (!cancelled && liveMusicCtxRef.current && liveMusicCtxRef.current.state === 'running') {
+            scheduleEffectSfx(liveMusicCtxRef.current, liveMusicCtxRef.current.destination, cue.sfx, liveMusicCtxRef.current.currentTime, 0.9);
+          }
+        }, delayMs);
+        liveSfxTimers.push(timerId);
+      }
+    }
+
     const renderLoop = () => {
       if (cancelled) return;
       const elapsed = Date.now() - itemStartTime;
@@ -772,6 +821,7 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
           subtitleStyle,
           paradeEnabled,
           paradeTurnPlan: liveParadePlan,
+          effectCues: liveEffectCues,
         });
       }
 
@@ -782,10 +832,11 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
 
     return () => {
       cancelled = true;
+      liveSfxTimers.forEach((tid) => clearTimeout(tid));
       if (advanceTimer) clearTimeout(advanceTimer);
       if (liveAnimRef.current) cancelAnimationFrame(liveAnimRef.current);
     };
-  }, [mode, currentChapterIndex, currentTurnIndex, isPlaying, motionPreset, motionMode, aspectRatio, subtitleStyle, paradeEnabled, isPaidPlan, removeAppBrand, hasDialogueTurns]);
+  }, [mode, currentChapterIndex, currentTurnIndex, isPlaying, isMuted, motionPreset, motionMode, aspectRatio, subtitleStyle, paradeEnabled, effectsEnabled, isPaidPlan, removeAppBrand, hasDialogueTurns]);
 
   // Production-grade Client-Side Video Exporter with locked audio/video clock sync.
   // Guarantees: zero silent-gap collapse, zero stale closures, zero clipped start/end syllables,
@@ -863,7 +914,7 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
         throw new Error('Não foi possível inicializar o renderizador 2D.');
       }
 
-      // 3. Preload ALL scene images, 3D parade sprites, living layers & pre-decode ALL AudioBuffers BEFORE recording starts
+      // 3. Preload ALL scene images, 3D parade sprites, 3D effect sprites, living layers & pre-decode ALL AudioBuffers BEFORE recording starts
       setRecordStatusText('Preparando imagens e decodificando áudios em alta qualidade...');
       try {
         await loadParadeLibraryCatalog();
@@ -874,6 +925,27 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
         await preloadParadeVehicleSprites(neededExportVehicles);
       } catch (libErr) {
         console.warn('Export parade sprite preload fallback:', libErr);
+      }
+      if (effectsEnabled) {
+        try {
+          await loadStoryEffectsCatalog();
+          const exportFxIds = new Set<string>();
+          for (const ch of exportChapters) {
+            const turns = ch.dialogueTurns || [];
+            if (turns.length > 0) {
+              for (const t of turns) {
+                for (const cue of resolveTurnEffectCues(t, true)) exportFxIds.add(cue.id);
+              }
+            } else {
+              for (const cue of resolveTurnEffectCues(ch.text, true)) exportFxIds.add(cue.id);
+            }
+          }
+          if (exportFxIds.size > 0) {
+            await preloadStoryEffectSprites(Array.from(exportFxIds));
+          }
+        } catch (fxErr) {
+          console.warn('Export effects sprite preload fallback:', fxErr);
+        }
       }
       const sceneImages: HTMLImageElement[] = [];
       const decodedTurnBuffers: Map<string, AudioBuffer> = new Map();
@@ -1067,7 +1139,8 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
       const playSegmentAndRender = async (
         audioBuffer: AudioBuffer | undefined,
         fallbackDurationSec: number,
-        drawAtElapsed: (elapsedSec: number, totalSec: number) => void
+        drawAtElapsed: (elapsedSec: number, totalSec: number) => void,
+        onScheduledStart?: (turnStartCtxTime: number, totalSec: number) => void
       ) => {
         const startOffsetSec = 0.03; // tiny lookahead prevents clipped initial consonant
         const tailPadSec = 0.34; // natural breathing room after speech finishes
@@ -1078,6 +1151,9 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
         let speechEnded = !audioBuffer;
         let speechSource: AudioBufferSourceNode | null = null;
         const turnStartCtxTime = audioCtx!.currentTime;
+        if (onScheduledStart) {
+          onScheduledStart(turnStartCtxTime, totalSec);
+        }
 
         if (audioBuffer) {
           speechSource = audioCtx!.createBufferSource();
@@ -1145,38 +1221,52 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
             };
 
             const turnParadePlan = exportParadePlans.get(`${i}:${tIdx}`);
+            const turnEffectCues = resolveTurnEffectCues(turn, effectsEnabled);
             setRecordStatusText(`Gravando Cena ${i + 1}/${exportChapters.length} — ${turn.speakerName}...`);
 
             let lastElapsedSec = 0;
-            await playSegmentAndRender(audioBuffer, fallbackSec, (elapsedSec, totalSec) => {
-              lastElapsedSec = elapsedSec;
-              const turnProg = Math.min(1.0, elapsedSec / Math.max(0.01, totalSec));
-              const sceneProg = Math.min(1.0, (tIdx + turnProg) / Math.max(1, chapterTurns.length));
+            await playSegmentAndRender(
+              audioBuffer,
+              fallbackSec,
+              (elapsedSec, totalSec) => {
+                lastElapsedSec = elapsedSec;
+                const turnProg = Math.min(1.0, elapsedSec / Math.max(0.01, totalSec));
+                const sceneProg = Math.min(1.0, (tIdx + turnProg) / Math.max(1, chapterTurns.length));
 
-              renderMotionSceneFrame({
-                ctx,
-                canvas,
-                img: sceneImg,
-                progress: sceneProg,
-                turnProgress: turnProg,
-                elapsedMs: chapterElapsedMs + elapsedSec * 1000,
-                preset: motionPreset,
-                mode: motionMode,
-                sceneIndex: i,
-                chapterTitle: chap.title,
-                chapterText: turn.text,
-                avatarImages: preloadedAvatarImages.current,
-                castAvatars: visibleCast && visibleCast.length > 0 ? visibleCast : preloadedCastAvatars.current,
-                activeSpeaker: activeSpeakerInfo,
-                livingLayers: chapLivingLayers,
-                titleAnimation: chapTitleAnim,
-                particleSystem: exportParticles,
-                aspectRatio,
-                subtitleStyle,
-                paradeEnabled,
-                paradeTurnPlan: turnParadePlan,
-              });
-            });
+                renderMotionSceneFrame({
+                  ctx,
+                  canvas,
+                  img: sceneImg,
+                  progress: sceneProg,
+                  turnProgress: turnProg,
+                  elapsedMs: chapterElapsedMs + elapsedSec * 1000,
+                  preset: motionPreset,
+                  mode: motionMode,
+                  sceneIndex: i,
+                  chapterTitle: chap.title,
+                  chapterText: turn.text,
+                  avatarImages: preloadedAvatarImages.current,
+                  castAvatars: visibleCast && visibleCast.length > 0 ? visibleCast : preloadedCastAvatars.current,
+                  activeSpeaker: activeSpeakerInfo,
+                  livingLayers: chapLivingLayers,
+                  titleAnimation: chapTitleAnim,
+                  particleSystem: exportParticles,
+                  aspectRatio,
+                  subtitleStyle,
+                  paradeEnabled,
+                  paradeTurnPlan: turnParadePlan,
+                  effectCues: turnEffectCues,
+                });
+              },
+              (turnStartCtxTime, totalSec) => {
+                for (const cue of turnEffectCues) {
+                  if (!cue.sfx || cue.sfx === 'none') continue;
+                  const sfxAt = turnStartCtxTime + Math.max(0.04, cue.startRatio * totalSec);
+                  scheduleEffectSfx(audioCtx, recordingDest, cue.sfx, sfxAt, 0.9);
+                  scheduleEffectSfx(audioCtx, monitorGain, cue.sfx, sfxAt, 0.9);
+                }
+              }
+            );
 
             chapterElapsedMs += lastElapsedSec * 1000;
             completedSegments++;
@@ -1187,31 +1277,45 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
           const audioBuffer = decodedChapterBuffers.get(i);
           const fallbackSec = Math.max(5.0, chap.text.split(' ').length * 0.32);
           const legacyParadePlan = exportParadePlans.get(`${i}:legacy`);
+          const legacyEffectCues = resolveTurnEffectCues(chap.text, effectsEnabled);
           setRecordStatusText(`Gravando Cena ${i + 1}/${exportChapters.length}...`);
 
-          await playSegmentAndRender(audioBuffer, fallbackSec, (elapsedSec, totalSec) => {
-            const progress = Math.min(1.0, elapsedSec / Math.max(0.01, totalSec));
-            renderMotionSceneFrame({
-              ctx,
-              canvas,
-              img: sceneImg,
-              progress,
-              elapsedMs: elapsedSec * 1000,
-              preset: motionPreset,
-              mode: motionMode,
-              sceneIndex: i,
-              chapterTitle: chap.title,
-              chapterText: chap.text,
-              avatarImages: preloadedAvatarImages.current,
-              livingLayers: chapLivingLayers,
-              titleAnimation: chapTitleAnim,
-              particleSystem: exportParticles,
-              aspectRatio,
-              subtitleStyle,
-              paradeEnabled,
-              paradeTurnPlan: legacyParadePlan,
-            });
-          });
+          await playSegmentAndRender(
+            audioBuffer,
+            fallbackSec,
+            (elapsedSec, totalSec) => {
+              const progress = Math.min(1.0, elapsedSec / Math.max(0.01, totalSec));
+              renderMotionSceneFrame({
+                ctx,
+                canvas,
+                img: sceneImg,
+                progress,
+                elapsedMs: elapsedSec * 1000,
+                preset: motionPreset,
+                mode: motionMode,
+                sceneIndex: i,
+                chapterTitle: chap.title,
+                chapterText: chap.text,
+                avatarImages: preloadedAvatarImages.current,
+                livingLayers: chapLivingLayers,
+                titleAnimation: chapTitleAnim,
+                particleSystem: exportParticles,
+                aspectRatio,
+                subtitleStyle,
+                paradeEnabled,
+                paradeTurnPlan: legacyParadePlan,
+                effectCues: legacyEffectCues,
+              });
+            },
+            (turnStartCtxTime, totalSec) => {
+              for (const cue of legacyEffectCues) {
+                if (!cue.sfx || cue.sfx === 'none') continue;
+                const sfxAt = turnStartCtxTime + Math.max(0.04, cue.startRatio * totalSec);
+                scheduleEffectSfx(audioCtx, recordingDest, cue.sfx, sfxAt, 0.9);
+                scheduleEffectSfx(audioCtx, monitorGain, cue.sfx, sfxAt, 0.9);
+              }
+            }
+          );
 
           completedSegments++;
           setRecordProgress(Math.min(99, Math.round((completedSegments / Math.max(1, totalSegments)) * 100)));
@@ -1531,6 +1635,42 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
                     }`}
                   >
                     Clássico
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* 3B2. EFEITOS 3D SINCRONIZADOS COM A FALA */}
+            <div className="w-full max-w-2xl px-4 bg-gray-800/50 border-4 border-black rounded-3xl p-4 shadow-inner">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="text-left">
+                  <h4 className="font-heading text-base text-cartoon-yellow flex items-center gap-2">
+                    🌸 Efeitos 3D Sincronizados
+                  </h4>
+                  <p className="text-[11px] text-gray-300 mt-0.5 leading-snug">
+                    Flores brotam atrás do personagem, estrelas cadentes, chuva suave, bolhas e peças 3D da biblioteca surgem junto com a narração — sem cobrir o rosto nem as legendas.
+                  </p>
+                </div>
+                <div className="flex gap-2 shrink-0">
+                  <button
+                    onClick={() => setEffectsEnabled(true)}
+                    className={`px-3.5 py-2 rounded-xl border-3 font-heading text-xs transition-all cursor-pointer ${
+                      effectsEnabled
+                        ? 'bg-cartoon-green text-black border-black scale-105 shadow-doodle'
+                        : 'bg-gray-700/50 text-gray-200 border-transparent hover:border-gray-500'
+                    }`}
+                  >
+                    ✓ Ativado
+                  </button>
+                  <button
+                    onClick={() => setEffectsEnabled(false)}
+                    className={`px-3.5 py-2 rounded-xl border-3 font-heading text-xs transition-all cursor-pointer ${
+                      !effectsEnabled
+                        ? 'bg-gray-700 text-white border-black scale-105 shadow-doodle'
+                        : 'bg-gray-700/50 text-gray-200 border-transparent hover:border-gray-500'
+                    }`}
+                  >
+                    Desligado
                   </button>
                 </div>
               </div>

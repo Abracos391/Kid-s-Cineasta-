@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 
 export const TutorialWidget: React.FC = () => {
   const [isMaximized, setIsMaximized] = useState(false);
+  const [isCameraOpen, setIsCameraOpen] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [processingProgress, setProcessingProgress] = useState(0);
   const [processingText, setProcessingText] = useState('Analisando as cenas do filme...');
@@ -12,14 +13,23 @@ export const TutorialWidget: React.FC = () => {
 
     // Listen for manual trigger events only
     const handleForceOpen = () => {
+      if (document.body.dataset.cameraOpen === 'true') return;
       setIsMaximized(true);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     };
 
+    const handleCameraToggle = () => {
+      const open = document.body.dataset.cameraOpen === 'true';
+      setIsCameraOpen(open);
+      if (open) setIsMaximized(false);
+    };
+
     window.addEventListener('open-tutorial-video', handleForceOpen);
+    window.addEventListener('camera-modal-toggle', handleCameraToggle);
 
     return () => {
       window.removeEventListener('open-tutorial-video', handleForceOpen);
+      window.removeEventListener('camera-modal-toggle', handleCameraToggle);
     };
   }, []);
 
@@ -69,8 +79,8 @@ export const TutorialWidget: React.FC = () => {
 
   return (
     <>
-      {/* 1. MINIMIZED FLOATING BALLOON */}
-      {!isMaximized && (
+      {/* 1. MINIMIZED FLOATING BALLOON (hidden while camera capture is active) */}
+      {!isMaximized && !isCameraOpen && (
         <div 
           id="tutorial-bubble-container"
           className="fixed bottom-6 right-6 z-[9999] flex flex-col items-end gap-2 pointer-events-none"
@@ -173,7 +183,7 @@ export const TutorialWidget: React.FC = () => {
                 className="w-full h-full"
                 allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
                 allowFullScreen
-                referrerPolicy="no-referrer"
+                referrerPolicy="strict-origin-when-cross-origin"
               ></iframe>
             </div>
           )}

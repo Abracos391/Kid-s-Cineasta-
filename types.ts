@@ -98,6 +98,33 @@ export interface StoryDirectionConfig {
   characterDirections: CharacterDirection[];
 }
 
+export type StoryEffectRegion = 'sky' | 'ground_behind' | 'atmosphere';
+
+export type StoryEffectSfx =
+  | 'none'
+  | 'bloom'
+  | 'rain'
+  | 'wind'
+  | 'bubbles'
+  | 'star'
+  | 'sparkle'
+  | 'celebrate'
+  | 'whoosh'
+  | 'soft_step'
+  | 'chime_soft';
+
+export interface StoryEffectCue {
+  id: string;
+  trigger: string;
+  startRatio: number;
+  durationRatio: number;
+  intensity: number;
+  density: number;
+  region: StoryEffectRegion;
+  direction?: 'ltr' | 'rtl' | 'up' | 'down';
+  sfx?: StoryEffectSfx;
+}
+
 export interface DialogueTurn {
   id: string;
   speakerType: 'narrator' | 'character';
@@ -110,6 +137,7 @@ export interface DialogueTurn {
   voiceName?: string;
   generatedAudio?: string;
   durationMs?: number;
+  fxCues?: StoryEffectCue[];
 }
 
 export interface StoryUsageMetrics {
@@ -141,6 +169,7 @@ export interface StoryChapter {
   dialogueTurns?: DialogueTurn[];
   presentAvatarIds?: string[];
   visualAction?: string;
+  fxCues?: StoryEffectCue[];
 }
 
 export interface YoutubePromo {

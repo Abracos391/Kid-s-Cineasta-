@@ -16,8 +16,10 @@ const AvatarCreator: React.FC = () => {
   const { user } = useAuth();
   
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const nativeCameraInputRef = useRef<HTMLInputElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const streamRef = useRef<MediaStream | null>(null);
   
   const [step, setStep] = useState<'upload' | 'camera' | 'processing' | 'result'>('upload');
   const [preview, setPreview] = useState<string | null>(null);
@@ -25,16 +27,32 @@ const AvatarCreator: React.FC = () => {
   const [name, setName] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
   const [isCameraReady, setIsCameraReady] = useState(false);
+  const [isFlashing, setIsFlashing] = useState(false);
+  const [cameraError, setCameraError] = useState<string | null>(null);
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
   const [errors, setErrors] = useState<{name?: string, image?: string}>({});
 
   useEffect(() => {
     return () => {
       stopCameraStream();
+      delete document.body.dataset.cameraOpen;
     };
   }, []);
 
+  useEffect(() => {
+    if (step === 'camera') {
+      document.body.dataset.cameraOpen = 'true';
+    } else {
+      delete document.body.dataset.cameraOpen;
+    }
+    window.dispatchEvent(new Event('camera-modal-toggle'));
+  }, [step]);
+
   const stopCameraStream = () => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach(track => track.stop());
+      streamRef.current = null;
+    }
     if (videoRef.current && videoRef.current.srcObject) {
       const stream = videoRef.current.srcObject as MediaStream;
       stream.getTracks().forEach(track => track.stop());
@@ -43,64 +61,110 @@ const AvatarCreator: React.FC = () => {
     setIsCameraReady(false);
   };
 
+  const attachStreamToVideo = async (stream: MediaStream) => {
+    streamRef.current = stream;
+    const video = videoRef.current;
+    if (!video) return;
+    video.srcObject = stream;
+    video.muted = true;
+    video.setAttribute('playsinline', 'true');
+    try {
+      await video.play();
+    } catch {
+      // Autoplay fallback handled by onLoadedMetadata/onCanPlay
+    }
+    if (video.readyState >= 2 && video.videoWidth > 0) {
+      setIsCameraReady(true);
+    }
+  };
+
+  useEffect(() => {
+    if (step === 'camera' && streamRef.current && videoRef.current && !videoRef.current.srcObject) {
+      void attachStreamToVideo(streamRef.current);
+    }
+  }, [step]);
+
   const startCamera = async (mode: 'user' | 'environment' = 'user') => {
     setErrors(prev => ({ ...prev, image: undefined }));
+    setCameraError(null);
+    stopCameraStream();
+    setFacingMode(mode);
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      // Fallback: open native mobile camera input
+      nativeCameraInputRef.current?.click();
+      return;
+    }
+
     setStep('camera');
     setIsCameraReady(false);
-    setFacingMode(mode);
-    stopCameraStream();
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ 
         video: { 
-          facingMode: mode,
+          facingMode: { ideal: mode },
           width: { ideal: 1280 },
           height: { ideal: 720 }
         },
         audio: false
       });
-      
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play();
-        setIsCameraReady(true);
-      }
+
+      await attachStreamToVideo(stream);
     } catch (err) {
       console.error("Erro ao acessar câmera:", err);
-      alert("Não conseguimos acessar sua câmera.");
+      stopCameraStream();
       setStep('upload');
+      setCameraError("Não conseguimos abrir a câmera ao vivo neste dispositivo. Use o botão \"Galeria\" ou \"Tirar Foto (Nativo)\" logo abaixo.");
     }
   };
 
   const switchCamera = () => {
-      const newMode = facingMode === 'user' ? 'environment' : 'user';
-      startCamera(newMode);
+    const newMode = facingMode === 'user' ? 'environment' : 'user';
+    void startCamera(newMode);
   };
 
   const takePhoto = () => {
     const video = videoRef.current;
-    const canvas = canvasRef.current;
+    if (!video) return;
 
-    if (video && canvas && isCameraReady) {
-      const width = video.videoWidth;
-      const height = video.videoHeight;
-      if (width === 0 || height === 0) return;
-      
-      canvas.width = width;
-      canvas.height = height;
-      const context = canvas.getContext('2d');
-      if (context) {
-        if (facingMode === 'user') {
-            context.translate(width, 0);
-            context.scale(-1, 1);
-        }
-        context.drawImage(video, 0, 0, width, height);
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
-        setPreview(dataUrl);
-        stopCameraStream();
-        setStep('upload');
-      }
+    const rawW = video.videoWidth;
+    const rawH = video.videoHeight;
+    if (!rawW || !rawH) {
+      setCameraError("A câmera ainda está iniciando. Aguarde um instante e toque no botão vermelho novamente.");
+      return;
     }
+
+    // Use mounted canvasRef if available, or safely create an offscreen canvas so photo capture NEVER silently fails
+    const canvas = canvasRef.current || document.createElement('canvas');
+    const maxSide = 1280;
+    const scale = Math.min(1, maxSide / Math.max(rawW, rawH));
+    const width = Math.max(1, Math.round(rawW * scale));
+    const height = Math.max(1, Math.round(rawH * scale));
+
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext('2d');
+    if (!context) return;
+
+    context.save();
+    if (facingMode === 'user') {
+      context.translate(width, 0);
+      context.scale(-1, 1);
+    }
+    context.drawImage(video, 0, 0, width, height);
+    context.restore();
+
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+    setIsFlashing(true);
+    setCameraError(null);
+    setErrors(prev => ({ ...prev, image: undefined }));
+    setPreview(dataUrl);
+
+    window.setTimeout(() => {
+      setIsFlashing(false);
+      stopCameraStream();
+      setStep('upload');
+    }, 120);
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -109,10 +173,12 @@ const AvatarCreator: React.FC = () => {
       const reader = new FileReader();
       reader.onloadend = () => {
         setPreview(reader.result as string);
+        setCameraError(null);
         setErrors(prev => ({ ...prev, image: undefined }));
       };
       reader.readAsDataURL(file);
     }
+    e.target.value = '';
   };
 
   const processImage = async () => {
@@ -268,7 +334,27 @@ const AvatarCreator: React.FC = () => {
                 className="hidden"
                 onChange={handleFileChange} 
               />
+              <input
+                type="file"
+                ref={nativeCameraInputRef}
+                accept="image/*"
+                capture="user"
+                className="hidden"
+                onChange={handleFileChange}
+              />
             </div>
+            {cameraError && (
+              <div className="bg-amber-50 border-2 border-amber-500 text-amber-900 rounded-xl p-3 text-sm font-bold text-center space-y-2">
+                <p>⚠️ {cameraError}</p>
+                <button
+                  type="button"
+                  onClick={() => nativeCameraInputRef.current?.click()}
+                  className="bg-cartoon-yellow text-black border-2 border-black px-4 py-1.5 rounded-lg font-bold hover:bg-yellow-300"
+                >
+                  📷 Tirar Foto (Nativo)
+                </button>
+              </div>
+            )}
             {errors.image && <p className="text-red-500 font-bold text-center text-sm animate-pulse">⚠️ {errors.image}</p>}
           </div>
 
@@ -286,29 +372,49 @@ const AvatarCreator: React.FC = () => {
         </Card>
       )}
 
+      {/* Hidden canvas used to capture the still photo frame cleanly */}
+      <canvas ref={canvasRef} className="hidden" />
+
       {step === 'camera' && (
-          <div className="fixed inset-0 z-[100] bg-black/95 flex flex-col items-center justify-center p-4">
+          <div className="fixed inset-0 z-[10020] bg-black/95 flex flex-col items-center justify-center p-4 gap-3">
+              <div className="bg-black/70 text-white px-4 py-1.5 rounded-full text-sm font-bold border border-white/30">
+                📸 Toque no botão vermelho para TIRAR A FOTO
+              </div>
               <div className="relative w-full max-w-lg bg-black rounded-3xl overflow-hidden border-8 border-cartoon-yellow shadow-2xl">
                   <video 
                       ref={videoRef} 
                       autoPlay 
                       playsInline 
                       muted 
-                      className={`w-full h-auto object-cover transition-transform duration-300 ${facingMode === 'user' ? 'transform scale-x-[-1]' : ''}`} 
+                      className={`w-full h-auto max-h-[68vh] object-cover transition-transform duration-300 ${facingMode === 'user' ? 'transform scale-x-[-1]' : ''}`} 
+                      onLoadedMetadata={() => {
+                        if (videoRef.current && videoRef.current.videoWidth > 0) {
+                          setIsCameraReady(true);
+                        }
+                      }}
                       onCanPlay={() => setIsCameraReady(true)}
                   ></video>
+
+                  {isFlashing && (
+                    <div className="absolute inset-0 bg-white/90 pointer-events-none transition-opacity" />
+                  )}
                   
-                  <div className="absolute bottom-0 left-0 w-full p-6 flex justify-between items-center bg-gradient-to-t from-black/80 to-transparent">
+                  <div className="absolute bottom-0 left-0 w-full p-6 flex justify-between items-center bg-gradient-to-t from-black/85 to-transparent">
                        <button 
+                         type="button"
                          onClick={() => { stopCameraStream(); setStep('upload'); }}
-                         className="bg-white/20 text-white rounded-full p-3 hover:bg-white/40 transition-colors w-12 h-12 flex items-center justify-center"
+                         title="Cancelar"
+                         className="bg-white/25 text-white rounded-full p-3 hover:bg-white/40 transition-colors w-12 h-12 flex items-center justify-center font-bold"
                        >
                            ✕
                        </button>
 
                        <button 
+                         type="button"
                          onClick={takePhoto}
                          disabled={!isCameraReady}
+                         title="Tirar Foto"
+                         aria-label="Tirar Foto"
                          className={`w-20 h-20 rounded-full border-8 border-gray-300 shadow-lg flex items-center justify-center group transition-all transform active:scale-95
                             ${isCameraReady 
                                 ? 'bg-white cursor-pointer hover:border-white' 
@@ -319,14 +425,19 @@ const AvatarCreator: React.FC = () => {
                        </button>
 
                        <button 
+                         type="button"
                          onClick={switchCamera}
                          disabled={!isCameraReady}
-                         className="bg-white/20 text-white rounded-full p-3 hover:bg-cartoon-blue/80 hover:text-white transition-colors w-12 h-12 flex items-center justify-center disabled:opacity-30"
+                         title="Trocar Câmera"
+                         className="bg-white/25 text-white rounded-full p-3 hover:bg-cartoon-blue/80 hover:text-white transition-colors w-12 h-12 flex items-center justify-center disabled:opacity-30"
                        >
                            🔄
                        </button>
                   </div>
               </div>
+              {cameraError && (
+                <p className="text-yellow-300 text-xs font-bold text-center max-w-md">{cameraError}</p>
+              )}
           </div>
       )}
 

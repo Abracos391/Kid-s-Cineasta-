@@ -1,7 +1,7 @@
 // Cineasta Motion Engine - 100% Client-Side Video & Animation Pipeline (R$ 0,00 Custo de Servidor)
 // Supports: Ken Burns, 3D Parallax/Depth Illusion, Real-Time Physics Particles, Breathing Loop, Dynamic Karaoke Subtitles (Shorts Style), Living Layered Scenes & 3D Gold Pop Title.
 
-import { LivingSceneLayer, LivingSceneConfig } from '../types';
+import { LivingSceneLayer, LivingSceneConfig, StoryEffectCue } from '../types';
 import { safeDecodePCMToAudioBuffer } from './audioUtils';
 import {
   ParadeTurnPlan,
@@ -9,6 +9,10 @@ import {
   drawCharacterParadeLayer,
   processAvatarCutout,
 } from './characterParadeEngine';
+import {
+  drawStoryEffectsBackLayer,
+  drawStoryEffectsAtmosphereLayer,
+} from './storyEffectsEngine';
 
 export { processAvatarCutout };
 export type { AvatarCutoutSprite };
@@ -830,6 +834,7 @@ export const renderMotionSceneFrame = ({
   subtitleStyle = 'karaoke',
   paradeEnabled = false,
   paradeTurnPlan,
+  effectCues,
 }: {
   ctx: CanvasRenderingContext2D;
   canvas: HTMLCanvasElement;
@@ -852,6 +857,7 @@ export const renderMotionSceneFrame = ({
   subtitleStyle?: SubtitleStyle;
   paradeEnabled?: boolean;
   paradeTurnPlan?: ParadeTurnPlan;
+  effectCues?: StoryEffectCue[];
 }) => {
   const width = canvas.width;
   const height = canvas.height;
@@ -929,6 +935,21 @@ export const renderMotionSceneFrame = ({
     drawLivingSceneLayers(ctx, width, height, elapsedSec, livingLayers, isPortrait);
   }
 
+  // 3B. Synchronized Story Effects — Atmosphere (soft rain/snow/bubbles/leaves above safe band)
+  if (effectCues && effectCues.length > 0) {
+    drawStoryEffectsAtmosphereLayer({
+      ctx,
+      width,
+      height,
+      isPortrait,
+      subtitleStyle,
+      elapsedSec,
+      turnProgress: subtitleProgress,
+      cues: effectCues,
+      speakerDirection: paradeTurnPlan?.direction || 'ltr',
+    });
+  }
+
   // 4. Draw Particle System Overlay (Premium Mode)
   if (isPremium && particleSystem) {
     particleSystem.updateAndDraw(ctx);
@@ -948,6 +969,21 @@ export const renderMotionSceneFrame = ({
     grad.addColorStop(1, 'rgba(0, 0, 0, 0.92)');
     ctx.fillStyle = grad;
     ctx.fillRect(0, height - gradientHeight, width, gradientHeight);
+  }
+
+  // 6B. Synchronized Story Effects — Sky & Ground-Behind Layer (strictly BEHIND speaker!)
+  if (effectCues && effectCues.length > 0) {
+    drawStoryEffectsBackLayer({
+      ctx,
+      width,
+      height,
+      isPortrait,
+      subtitleStyle,
+      elapsedSec,
+      turnProgress: subtitleProgress,
+      cues: effectCues,
+      speakerDirection: paradeTurnPlan?.direction || 'ltr',
+    });
   }
 
   // 7. Surprise Character Parade Layer (independent bottom-stage layer with rotating vehicles & mic)

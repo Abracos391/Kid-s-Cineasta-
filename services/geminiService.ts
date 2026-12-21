@@ -16,6 +16,7 @@ import {
   accumulateUsage,
   createEmptyUsageMetrics,
 } from "./storyDirectionConfig";
+import { getCompactEffectIdList, validateAndSanitizeEffectCues } from "./storyEffectsLibrary";
 
 // --- CONFIGURAÇÃO DO CLIENTE (VIA SERVIDOR) ---
 
@@ -795,6 +796,18 @@ const cinematicStorySchema = {
                 emotion: { type: Type.STRING },
                 text: { type: Type.STRING },
                 visualAction: { type: Type.STRING },
+                fxCues: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      id: { type: Type.STRING },
+                      trigger: { type: Type.STRING },
+                      intensity: { type: Type.NUMBER },
+                    },
+                    required: ["id", "trigger"],
+                  },
+                },
               },
               required: ["speakerType", "speakerName", "emotion", "text", "visualAction"],
             },
@@ -897,6 +910,7 @@ REGRAS DE QUALIDADE E PROIBIÇÕES ABSOLUTAS:
 - Para cada cena, preencha "presentAvatarIds" com os IDs dos personagens visíveis na cena.
 - Em "visualDescription" (Inglês), preserve a IDENTIDADE VISUAL PERMANENTE (aparência, cores, roupas, espécie) dos personagens presentes na cena, estilo 3D Pixar colorido, iluminação cinematográfica. STRICT CONSTRAINT: ZERO text, no letters, no words, no logos, no watermark, no captions.
 - Para "emotion", use uma palavra/expressão curta em português para guiar a interpretação vocal (ex: "curioso", "empolgado", "surpreso", "carinhoso", "brincalhão", "preocupado", "alegre").
+- EFEITOS SINCRONIZADOS (OPCIONAL E ENXUTO): apenas nas falas que realmente mencionem um lugar, clima, objeto ou fenômeno abaixo, inclua até 1 ou 2 itens em "fxCues" com { id, trigger, intensity (0.5 a 0.9) } usando SOMENTE IDs desta lista: ${getCompactEffectIdList()}. Se a fala for comum, omita "fxCues" ou deixe [].
 `;
 
   try {
@@ -950,6 +964,8 @@ REGRAS DE QUALIDADE E PROIBIÇÕES ABSOLUTAS:
           const cleanText = sanitizeScriptText(t.text);
           if (!cleanText) return null;
 
+          const validatedCues = validateAndSanitizeEffectCues(t.fxCues, 2);
+
           return {
             id: `c${chIdx}_t${tIdx}`,
             speakerType,
@@ -960,6 +976,7 @@ REGRAS DE QUALIDADE E PROIBIÇÕES ABSOLUTAS:
             text: cleanText,
             visualAction: sanitizeScriptText(t.visualAction) || '',
             voiceName: speakerType === 'narrator' ? narratorVoiceName : charDir?.voiceName || 'Kore',
+            ...(validatedCues.length > 0 ? { fxCues: validatedCues } : {}),
           } as DialogueTurn;
         })
         .filter((item): item is DialogueTurn => Boolean(item));
