@@ -746,13 +746,17 @@ export const callServerGeminiTTS = async (payload: {
   model: string;
   usageMetadata?: GeminiUsageMetadata | null;
 }> => {
-  const maxAttempts = 3;
+  const maxAttempts = 2;
   let lastError: any;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       const controller = new AbortController();
-      const timeoutId = window.setTimeout(() => controller.abort(), 35000);
+      let timedOut = false;
+      const timeoutId = window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, 22000);
 
       let res: Response;
       try {
@@ -762,6 +766,13 @@ export const callServerGeminiTTS = async (payload: {
           body: JSON.stringify(payload),
           signal: controller.signal,
         });
+      } catch (fetchErr: any) {
+        if (timedOut) {
+          const timeoutErr: any = new Error('Tempo limite excedido ao gerar a voz (22s).');
+          timeoutErr.status = 504;
+          throw timeoutErr;
+        }
+        throw fetchErr;
       } finally {
         window.clearTimeout(timeoutId);
       }
@@ -802,12 +813,10 @@ export const callServerGeminiTTS = async (payload: {
       lastError = err;
     }
 
-    // Exponential backoff (respect rate limits cleanly during 5-avatar batches)
-    const backoffMs = attempt === 1 ? 900 : 2100;
-    await sleep(backoffMs);
+    await sleep(700);
   }
 
-  throw lastError || new Error('Falha ao gerar áudio após múltiplas tentativas.');
+  throw lastError || new Error('Falha ao gerar áudio após tentativas.');
 };
 
 export const generateSpeech = async (text: string, voiceName: string = 'Kore'): Promise<string> => {

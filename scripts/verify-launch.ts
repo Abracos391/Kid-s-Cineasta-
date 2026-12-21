@@ -203,6 +203,9 @@ assert(player.includes('removeAppBrand') && player.includes('isPaidPlan'), 'Cine
 assert(player.includes('preloadParadeVehicleSprites'), 'CineastaPlayer deve pré-carregar veículos 3D');
 assert(player.includes('preloadStoryEffectSprites'), 'CineastaPlayer deve pré-carregar efeitos 3D');
 assert(player.includes('effectsEnabled'), 'CineastaPlayer deve permitir ligar/desligar efeitos sincronizados');
+assert(player.includes('voicePrepProgress') && player.includes('cancelExportRef'), 'CineastaPlayer deve exibir progresso real e botão cancelar durante preparo de vozes');
+assert(player.includes('CONCURRENCY = Math.min(3'), 'CineastaPlayer deve gerar vozes com concorrência controlada (3x)');
+assert(player.includes('withTimeout('), 'CineastaPlayer deve aplicar timeout em AudioContext e preloads de exportação');
 
 const geminiSvc = readText('services/geminiService.ts');
 assert(geminiSvc.includes('referencePhotoBase64'), 'generateCaricatureImage deve receber a foto real de referência');

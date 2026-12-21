@@ -222,6 +222,17 @@ export const preloadImageSafe = async (src?: string): Promise<HTMLImageElement> 
       resolve(createFallbackImage());
       return;
     }
+    let settled = false;
+    const finish = (result: HTMLImageElement) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve(result);
+    };
+    const timer = window.setTimeout(() => {
+      finish(createFallbackImage());
+    }, 8000);
+
     const img = new Image();
     img.crossOrigin = 'anonymous';
 
@@ -233,12 +244,8 @@ export const preloadImageSafe = async (src?: string): Promise<HTMLImageElement> 
       img.src = src;
     }
 
-    img.onload = () => resolve(img);
-    img.onerror = () => {
-      // Fallback
-      const fallback = createFallbackImage();
-      resolve(fallback);
-    };
+    img.onload = () => finish(img);
+    img.onerror = () => finish(createFallbackImage());
   });
 };
 

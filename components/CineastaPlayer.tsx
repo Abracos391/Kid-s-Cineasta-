@@ -114,11 +114,13 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
 
   // Export / Recording States
   const [recordProgress, setRecordProgress] = useState(0);
+  const [voicePrepProgress, setVoicePrepProgress] = useState(0);
   const [recordStatus, setRecordStatus] = useState<'idle' | 'preparing' | 'recording' | 'finished' | 'error'>('idle');
   const [recordStatusText, setRecordStatusText] = useState('');
   const [exportErrorMessage, setExportErrorMessage] = useState<string | null>(null);
   const [recordedVideoUrl, setRecordedVideoUrl] = useState<string | null>(null);
   const [recordedMimeType, setRecordedMimeType] = useState<string>('video/webm');
+  const cancelExportRef = useRef<boolean>(false);
 
   // Always holds the freshest story snapshot (prevents stale closure bugs after dubbing)
   const latestStoryRef = useRef<Story>(story);
@@ -298,10 +300,14 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
 
   // Ensure all chapters/dialogue turns have generated speech tracks before recording or playing.
   // Returns the freshly updated story/chapters directly so callers never read stale React closures.
-  const ensureAllVoicesGenerated = async (overrideVoice?: string): Promise<VoicePreparationResult> => {
+  const ensureAllVoicesGenerated = async (
+    overrideVoice?: string,
+    shouldCancel?: () => boolean
+  ): Promise<VoicePreparationResult> => {
     const baseStory = latestStoryRef.current;
     const voiceToUse = overrideVoice || selectedVoice;
     setVoicesLoading(true);
+    setVoicePrepProgress(5);
     setVoiceLoadingText('Preparando dublagens mágicas...');
 
     const updatedChapters: StoryChapter[] = (baseStory.chapters || []).map((c) => ({
@@ -328,28 +334,73 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
       }
     };
 
-    const waitMs = (ms: number) => new Promise((r) => window.setTimeout(r, ms));
+    const makeSnapshot = (): Story => ({
+      ...baseStory,
+      chapters: updatedChapters.map((c) => ({
+        ...c,
+        dialogueTurns: c.dialogueTurns ? c.dialogueTurns.map((t) => ({ ...t })) : undefined,
+      })),
+      voiceName: voiceToUse,
+      usageMetrics: usage,
+    });
 
+    type VoiceTask =
+      | { kind: 'turn'; sceneIndex: number; turnIndex: number }
+      | { kind: 'chapter'; sceneIndex: number };
+
+    const tasks: VoiceTask[] = [];
     if (storyHasDialogues) {
-      const missingCount = updatedChapters.reduce(
-        (acc, ch) =>
-          acc + (ch.dialogueTurns ? ch.dialogueTurns.filter((t) => !t.generatedAudio).length : 0),
-        0
-      );
-      let doneCount = 0;
-
       for (let i = 0; i < updatedChapters.length; i++) {
         const chap = updatedChapters[i];
         if (!chap.dialogueTurns || chap.dialogueTurns.length === 0) continue;
-
         for (let j = 0; j < chap.dialogueTurns.length; j++) {
-          const turn = chap.dialogueTurns[j];
-          if (turn.generatedAudio) continue;
+          if (!chap.dialogueTurns[j].generatedAudio) {
+            tasks.push({ kind: 'turn', sceneIndex: i, turnIndex: j });
+          }
+        }
+      }
+    } else {
+      for (let i = 0; i < updatedChapters.length; i++) {
+        if (!updatedChapters[i].generatedAudio) {
+          tasks.push({ kind: 'chapter', sceneIndex: i });
+        }
+      }
+    }
 
-          doneCount++;
-          const label = `Dublando ${turn.speakerName} (${doneCount}/${missingCount || 1}) — Cena ${i + 1}...`;
-          setVoiceLoadingText(label);
-          setRecordStatusText(label);
+    const totalTasks = tasks.length;
+    if (totalTasks === 0) {
+      setVoicePrepProgress(100);
+      setVoiceLoadingText('Todas as vozes já estão prontas!');
+      setRecordStatusText('Todas as vozes já estão prontas!');
+      setVoicesLoading(false);
+      return {
+        ok: true,
+        story: makeSnapshot(),
+        chapters: updatedChapters,
+        failedTurns: [],
+      };
+    }
+
+    // Controlled concurrency (3 parallel requests max) makes 20–30 turn stories ~3x faster
+    // without bursting Gemini TTS rate limits.
+    const CONCURRENCY = Math.min(3, totalTasks);
+    let nextTaskIndex = 0;
+    let completedCount = 0;
+    let lastSavedAtCount = 0;
+
+    const runWorker = async () => {
+      while (true) {
+        if (shouldCancel?.()) return;
+        const myIndex = nextTaskIndex++;
+        if (myIndex >= totalTasks) return;
+
+        const task = tasks[myIndex];
+        if (task.kind === 'turn') {
+          const chap = updatedChapters[task.sceneIndex];
+          const turn = chap.dialogueTurns![task.turnIndex];
+          const startLabel = `Dublando falas (${completedCount}/${totalTasks} prontas) — Cena ${task.sceneIndex + 1} (${turn.speakerName})...`;
+          setVoiceLoadingText(startLabel);
+          setRecordStatusText(startLabel);
 
           const fallbackVoice =
             turn.speakerType === 'narrator'
@@ -365,7 +416,7 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
             );
 
             if (res.audioBase64) {
-              chap.dialogueTurns[j] = {
+              chap.dialogueTurns![task.turnIndex] = {
                 ...turn,
                 voiceName: turn.voiceName || fallbackVoice,
                 generatedAudio: res.audioBase64,
@@ -380,8 +431,8 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
               hasUpdates = true;
             } else {
               failedTurns.push({
-                sceneIndex: i,
-                turnIndex: j,
+                sceneIndex: task.sceneIndex,
+                turnIndex: task.turnIndex,
                 speakerName: turn.speakerName,
                 reason: 'Áudio vazio retornado pela IA.',
               });
@@ -389,30 +440,22 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
           } catch (err: any) {
             console.warn(`Erro ao dublar fala ${turn.id} (${turn.speakerName}):`, err);
             failedTurns.push({
-              sceneIndex: i,
-              turnIndex: j,
+              sceneIndex: task.sceneIndex,
+              turnIndex: task.turnIndex,
               speakerName: turn.speakerName,
               reason: err?.message || 'Falha na síntese de voz.',
             });
           }
+        } else {
+          const chap = updatedChapters[task.sceneIndex];
+          const startLabel = `Dublando Cena ${task.sceneIndex + 1} de ${updatedChapters.length} (${completedCount}/${totalTasks})...`;
+          setVoiceLoadingText(startLabel);
+          setRecordStatusText(startLabel);
 
-          // Gentle pacing between sequential calls to prevent rate-limit bursts on 5-avatar stories
-          if (doneCount < missingCount) {
-            await waitMs(220);
-          }
-        }
-      }
-    } else {
-      for (let i = 0; i < updatedChapters.length; i++) {
-        const chap = updatedChapters[i];
-        if (!chap.generatedAudio) {
-          const label = `Dublando Cena ${i + 1} de ${updatedChapters.length}...`;
-          setVoiceLoadingText(label);
-          setRecordStatusText(label);
           try {
             const audio = await generateSpeech(chap.text, voiceToUse);
             if (audio) {
-              updatedChapters[i] = { ...chap, generatedAudio: audio };
+              updatedChapters[task.sceneIndex] = { ...chap, generatedAudio: audio };
               usage = accumulateUsage(usage, 'legacy', {
                 ttsCalls: 1,
                 ttsChars: chap.text.length,
@@ -420,35 +463,41 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
               hasUpdates = true;
             } else {
               failedTurns.push({
-                sceneIndex: i,
+                sceneIndex: task.sceneIndex,
                 turnIndex: 0,
-                speakerName: `Cena ${i + 1}`,
+                speakerName: `Cena ${task.sceneIndex + 1}`,
                 reason: 'Áudio vazio retornado pela IA.',
               });
             }
           } catch (err: any) {
-            console.warn(`Erro ao narrar cena ${i + 1}:`, err);
+            console.warn(`Erro ao narrar cena ${task.sceneIndex + 1}:`, err);
             failedTurns.push({
-              sceneIndex: i,
+              sceneIndex: task.sceneIndex,
               turnIndex: 0,
-              speakerName: `Cena ${i + 1}`,
+              speakerName: `Cena ${task.sceneIndex + 1}`,
               reason: err?.message || 'Falha na narração.',
             });
           }
+        }
 
-          if (i < updatedChapters.length - 1) {
-            await waitMs(220);
-          }
+        completedCount++;
+        const pct = Math.min(98, Math.max(5, Math.round((completedCount / totalTasks) * 95)));
+        setVoicePrepProgress(pct);
+        const progressLabel = `Dublando falas: ${completedCount}/${totalTasks} concluídas...`;
+        setVoiceLoadingText(progressLabel);
+        setRecordStatusText(progressLabel);
+
+        // Save incrementally every 4 completed tracks so billed audio is never lost
+        if (hasUpdates && completedCount - lastSavedAtCount >= 4) {
+          lastSavedAtCount = completedCount;
+          await persistSnapshot(makeSnapshot());
         }
       }
-    }
-
-    const updatedStory: Story = {
-      ...baseStory,
-      chapters: updatedChapters,
-      voiceName: voiceToUse,
-      usageMetrics: usage,
     };
+
+    await Promise.all(Array.from({ length: CONCURRENCY }, () => runWorker()));
+
+    const updatedStory = makeSnapshot();
 
     // Always persist partial successes so generated (and billed) voice tracks are never lost
     if (hasUpdates) {
@@ -457,9 +506,12 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
       latestStoryRef.current = updatedStory;
     }
 
+    if (!shouldCancel?.() && failedTurns.length === 0) {
+      setVoicePrepProgress(100);
+    }
     setVoicesLoading(false);
     return {
-      ok: failedTurns.length === 0,
+      ok: !shouldCancel?.() && failedTurns.length === 0,
       story: updatedStory,
       chapters: updatedChapters,
       failedTurns,
@@ -842,10 +894,12 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
   // Guarantees: zero silent-gap collapse, zero stale closures, zero clipped start/end syllables,
   // pre-decoded buffers before recording starts, and matched container/extension.
   const exportMotionVideo = async () => {
+    cancelExportRef.current = false;
     setExportErrorMessage(null);
     setRecordStatus('preparing');
     setRecordStatusText('Verificando e gerando todas as vozes dos personagens...');
     setRecordProgress(0);
+    setVoicePrepProgress(5);
 
     if (recordedVideoUrlRef.current) {
       URL.revokeObjectURL(recordedVideoUrlRef.current);
@@ -853,29 +907,23 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
     }
     setMode('record');
 
-    // 1. Ensure ALL voices are ready and read the returned fresh chapters (never stale closure)
-    const prep = await ensureAllVoicesGenerated();
-    if (!prep.ok) {
-      const sampleNames = prep.failedTurns
-        .slice(0, 4)
-        .map((f) => `Cena ${f.sceneIndex + 1} (${f.speakerName})`)
-        .join(', ');
-      setExportErrorMessage(
-        `Não foi possível gerar ${prep.failedTurns.length} fala(s) antes de exportar: ${sampleNames}. ` +
-          `As vozes já concluídas foram salvas — clique em "Tentar novamente" para completar e exportar sem trechos mudos.`
-      );
-      setRecordStatus('error');
-      return;
-    }
+    // Helper so no async browser/network call can freeze the export screen forever
+    const withTimeout = <T,>(promise: Promise<T>, ms: number, label: string): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        const timer = window.setTimeout(() => reject(new Error(`Timeout em: ${label}`)), ms);
+        promise.then(
+          (v) => {
+            window.clearTimeout(timer);
+            resolve(v);
+          },
+          (e) => {
+            window.clearTimeout(timer);
+            reject(e);
+          }
+        );
+      });
 
-    const exportChapters = prep.chapters;
-    if (!exportChapters.length) {
-      setExportErrorMessage('Esta história não possui cenas para exportar.');
-      setRecordStatus('error');
-      return;
-    }
-
-    // 2. Prepare AudioContext & Canvas
+    // Unlock AudioContext IMMEDIATELY inside the user click gesture (before async TTS waits!)
     let audioCtx: AudioContext | null = null;
     let stopKeepAlive: (() => void) | null = null;
     let musicBed: AmbientMusicBed | null = null;
@@ -898,7 +946,52 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
       const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
       audioCtx = new AudioContextClass();
       if (audioCtx.state === 'suspended') {
-        await audioCtx.resume();
+        // Never block forever if autoplay policy pauses resume
+        audioCtx.resume().catch(() => {});
+      }
+    } catch {
+      audioCtx = null;
+    }
+
+    // 1. Ensure ALL voices are ready and read the returned fresh chapters (never stale closure)
+    const prep = await ensureAllVoicesGenerated(undefined, () => cancelExportRef.current);
+    if (cancelExportRef.current) {
+      cleanupAudioResources();
+      setRecordStatus('idle');
+      setMode('selection');
+      return;
+    }
+    if (!prep.ok) {
+      cleanupAudioResources();
+      const sampleNames = prep.failedTurns
+        .slice(0, 4)
+        .map((f) => `Cena ${f.sceneIndex + 1} (${f.speakerName})`)
+        .join(', ');
+      setExportErrorMessage(
+        `Não foi possível gerar ${prep.failedTurns.length} fala(s) antes de exportar: ${sampleNames}. ` +
+          `As vozes já concluídas foram salvas — clique em "Tentar novamente" para completar e exportar sem trechos mudos.`
+      );
+      setRecordStatus('error');
+      return;
+    }
+
+    const exportChapters = prep.chapters;
+    if (!exportChapters.length) {
+      cleanupAudioResources();
+      setExportErrorMessage('Esta história não possui cenas para exportar.');
+      setRecordStatus('error');
+      return;
+    }
+
+    try {
+      if (!audioCtx || audioCtx.state === 'closed') {
+        const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
+        audioCtx = new AudioContextClass();
+      }
+      if (audioCtx.state === 'suspended') {
+        await withTimeout(audioCtx.resume(), 2500, 'AudioContext.resume').catch(() => {
+          console.warn('AudioContext resume timed out; continuing safely.');
+        });
       }
 
       const canvas = exportCanvasRef.current;
@@ -914,35 +1007,47 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
         throw new Error('Não foi possível inicializar o renderizador 2D.');
       }
 
-      // 3. Preload ALL scene images, 3D parade sprites, 3D effect sprites, living layers & pre-decode ALL AudioBuffers BEFORE recording starts
+      // 3. Preload ALL scene images, 3D parade sprites, 3D effect sprites & pre-decode ALL AudioBuffers BEFORE recording starts
       setRecordStatusText('Preparando imagens e decodificando áudios em alta qualidade...');
       try {
-        await loadParadeLibraryCatalog();
-        const exportParadePlans = buildStoryParadePlans(exportChapters, prep.story.theme || '');
-        const neededExportVehicles = Array.from(
-          new Set(Array.from(exportParadePlans.values()).map((p) => p.vehicle))
+        await withTimeout(
+          (async () => {
+            await loadParadeLibraryCatalog();
+            const exportParadePlans = buildStoryParadePlans(exportChapters, prep.story.theme || '');
+            const neededExportVehicles = Array.from(
+              new Set(Array.from(exportParadePlans.values()).map((p) => p.vehicle))
+            );
+            await preloadParadeVehicleSprites(neededExportVehicles);
+          })(),
+          8000,
+          'Parade sprites'
         );
-        await preloadParadeVehicleSprites(neededExportVehicles);
       } catch (libErr) {
         console.warn('Export parade sprite preload fallback:', libErr);
       }
       if (effectsEnabled) {
         try {
-          await loadStoryEffectsCatalog();
-          const exportFxIds = new Set<string>();
-          for (const ch of exportChapters) {
-            const turns = ch.dialogueTurns || [];
-            if (turns.length > 0) {
-              for (const t of turns) {
-                for (const cue of resolveTurnEffectCues(t, true)) exportFxIds.add(cue.id);
+          await withTimeout(
+            (async () => {
+              await loadStoryEffectsCatalog();
+              const exportFxIds = new Set<string>();
+              for (const ch of exportChapters) {
+                const turns = ch.dialogueTurns || [];
+                if (turns.length > 0) {
+                  for (const t of turns) {
+                    for (const cue of resolveTurnEffectCues(t, true)) exportFxIds.add(cue.id);
+                  }
+                } else {
+                  for (const cue of resolveTurnEffectCues(ch.text, true)) exportFxIds.add(cue.id);
+                }
               }
-            } else {
-              for (const cue of resolveTurnEffectCues(ch.text, true)) exportFxIds.add(cue.id);
-            }
-          }
-          if (exportFxIds.size > 0) {
-            await preloadStoryEffectSprites(Array.from(exportFxIds));
-          }
+              if (exportFxIds.size > 0) {
+                await preloadStoryEffectSprites(Array.from(exportFxIds));
+              }
+            })(),
+            8000,
+            'Story effect sprites'
+          );
         } catch (fxErr) {
           console.warn('Export effects sprite preload fallback:', fxErr);
         }
@@ -952,6 +1057,12 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
       const decodedChapterBuffers: Map<number, AudioBuffer> = new Map();
 
       for (let i = 0; i < exportChapters.length; i++) {
+        if (cancelExportRef.current) {
+          cleanupAudioResources();
+          setRecordStatus('idle');
+          setMode('selection');
+          return;
+        }
         const chap = exportChapters[i];
 
         let sceneImg = preloadedChapterImages.current.get(i);
@@ -968,12 +1079,20 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
             if (!turn.generatedAudio) {
               throw new Error(`Fala sem áudio na Cena ${i + 1} (${turn.speakerName}). Tente exportar novamente.`);
             }
-            const audioBuffer = decodeBase64PCMToAudioBuffer(audioCtx, turn.generatedAudio);
-            decodedTurnBuffers.set(`${i}:${tIdx}`, audioBuffer);
+            try {
+              const audioBuffer = decodeBase64PCMToAudioBuffer(audioCtx, turn.generatedAudio);
+              decodedTurnBuffers.set(`${i}:${tIdx}`, audioBuffer);
+            } catch {
+              throw new Error(`Áudio corrompido na Cena ${i + 1} (${turn.speakerName}). Tente exportar novamente.`);
+            }
           }
         } else if (chap.generatedAudio) {
-          const audioBuffer = decodeBase64PCMToAudioBuffer(audioCtx, chap.generatedAudio);
-          decodedChapterBuffers.set(i, audioBuffer);
+          try {
+            const audioBuffer = decodeBase64PCMToAudioBuffer(audioCtx, chap.generatedAudio);
+            decodedChapterBuffers.set(i, audioBuffer);
+          } catch {
+            throw new Error(`Áudio corrompido na Cena ${i + 1}. Tente exportar novamente.`);
+          }
         }
       }
 
@@ -1957,9 +2076,29 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
                 <h3 className="font-heading text-2xl text-cartoon-yellow mb-2">
                   Preparando Vozes e Áudios
                 </h3>
-                <p className="text-xs text-gray-200 font-sans">
+                <p className="text-xs text-gray-200 font-sans mb-4">
                   {recordStatusText || voiceLoadingText || 'Verificando todas as falas para garantir sincronia perfeita...'}
                 </p>
+                <div className="flex mb-1.5 items-center justify-between text-[11px] font-bold text-cartoon-yellow">
+                  <span>PROGRESSO DA DUBLAGEM</span>
+                  <span>{voicePrepProgress}%</span>
+                </div>
+                <div className="overflow-hidden h-4 flex rounded-lg bg-gray-800 border-2 border-black mb-4">
+                  <div
+                    style={{ width: `${Math.max(4, voicePrepProgress)}%` }}
+                    className="bg-cartoon-yellow transition-all duration-300"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    cancelExportRef.current = true;
+                    setRecordStatusText('Cancelando (as vozes já prontas ficam salvas)...');
+                  }}
+                  className="bg-gray-800 hover:bg-gray-700 text-white border-2 border-black font-heading text-xs px-4 py-2 rounded-xl cursor-pointer"
+                >
+                  Cancelar Exportação
+                </button>
               </div>
             )}
             
