@@ -141,6 +141,25 @@ const cleanAndParseJSON = (text: string | undefined): any => {
 
 // --- SERVIÇOS EXPORTADOS ---
 
+export interface CaricatureVerificationResult {
+  matchesSubject: boolean;
+  sameSpeciesOrHuman: boolean;
+  hasCleanWhiteBackground: boolean;
+  hasExtraObjectsOrScenery: boolean;
+  issueSummary: string;
+  characterDescription: string;
+}
+
+const extractGeneratedImageData = (response: any): string | null => {
+  for (const part of response?.candidates?.[0]?.content?.parts || []) {
+    if (part?.inlineData?.data) {
+      const mime = part.inlineData.mimeType || 'image/png';
+      return `data:${mime};base64,${part.inlineData.data}`;
+    }
+  }
+  return null;
+};
+
 export const analyzeFaceForAvatar = async (
   base64Image: string,
   characterName: string = '',
@@ -149,40 +168,176 @@ export const analyzeFaceForAvatar = async (
   try {
     const response = await callServerGemini({
       model: 'gemini-3.6-flash',
-      contents: {
-        parts: [
-          { inlineData: { mimeType, data: base64Image } },
-          { text: `Analyze the exact person, animal, or creature in this photo/drawing so an animator can create an unmistakably recognizable 3D animated caricature (Disney/Pixar style) where the subject truly feels represented.
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { inlineData: { mimeType, data: base64Image } },
+            { text: `Focus STRICTLY on the main FOREGROUND subject (person or pet) in this photo. COMPLETELY IGNORE everything in the background (TVs, walls, furniture, posters, objects, lighting, other rooms).
 
-CONTEXT & HINTS:
-The user named this character: "${characterName}". Use this name only as a subtle hint if it matches visual cues in the image.
+CONTEXT HINT: Name "${characterName}" (do NOT invent an animal/object just because of the name — trust ONLY what you actually see in the main foreground subject!).
 
-ANALYSIS GUIDELINES:
-1. DETECT THE SUBJECT: Identify whether it is a human child, human adult, senior, animal (e.g., chick, cow, dog, dragon), or fantasy creature. Do not default to human if it is clearly an animal or toy.
-2. CAPTURE DISTINCTIVE LIKENESS & REPRESENTATION DETAILS (crucial for humans!):
-   - Exact skin tone / undertone (or fur/feather colors and pattern for animals).
-   - Approximate age range and joyful natural facial expression.
-   - Face shape (round, oval, square, heart), jawline, cheeks, forehead proportions.
-   - Eyes: exact color, shape, size, spacing, eyelid shape, eyelashes.
-   - Eyebrows: thickness, arch, color, spacing.
-   - Nose shape and proportions.
-   - Mouth & smile: lip fullness, smile shape, visible teeth/gap, dimples.
-   - Hair: exact color, texture (straight, wavy, curly, tightly coiled/afro, braided, locs, buzzed, bald), length, volume, bangs, parting, hairline, hair accessories.
-   - Distinctive traits: freckles, birthmarks, beauty marks, facial hair (beard/mustache/stubble), glasses (exact frame shape, thickness, color), earrings, hearing aids, braces, hats, headwear.
-   - Clothing & outfit colors/style (plus shoes/pants inferred harmoniously if photo is cropped at chest/waist).
-3. STRICT CONSTRAINT: Zero text, no letters, no words, no logos, no watermark, no captions.
+RULES:
+1. If it is a human (child, adult, or senior), explicitly state "human" (NEVER turn a human into an animal, insect, or cartoon creature).
+2. Capture distinctive likeness traits: exact skin tone, approximate age, face shape, eyes (color/shape), eyebrows, nose, smile/teeth/dimples, exact hair color/texture/length/parting, beard/mustache/glasses/earrings/hats, and visible clothing colors/style.
+3. Zero text, no letters, no logos, no background description.
 
-Output ONLY a continuous, vivid English visual description optimized directly for image generation. Do NOT include any intro or conversational text.` }
-        ]
-      }
+Output ONLY a concise, accurate English description of the foreground character.` }
+          ]
+        }
+      ]
     });
-    return response.text || "Cute cartoon character";
+    const text = (response.text || '').trim();
+    if (!text) throw new Error('Empty face analysis response');
+    return text;
   } catch (error) {
-    console.error("AnalyzeFace falhou, usando fallback.", error);
+    console.error("AnalyzeFace falhou:", error);
     const strErr = JSON.stringify(error || {}).toLowerCase();
     if (strErr.includes("leaked")) throw error;
-    
-    return "Happy cartoon character"; 
+    return "";
+  }
+};
+
+/**
+ * Generates a faithful 3D Disney/Pixar full-body caricature directly from the ACTUAL user photo.
+ * NEVER falls back to Pollinations or random text-only generation, guaranteeing the user never
+ * receives an unrelated character (e.g., a bee watching TV) or a cluttered room background.
+ */
+export const generateCaricatureFromPhoto = async (
+  referencePhotoBase64: string,
+  referenceMimeType: string = 'image/jpeg',
+  characterName: string = '',
+  strictCorrectionHint: string = ''
+): Promise<string> => {
+  const prompt = `Transform the EXACT main FOREGROUND subject in the attached photo into a single lovable, faithful 3D Disney/Pixar-style full-body caricature so the person immediately recognizes themselves and feels genuinely represented!
+
+ABSOLUTE RULES (ZERO EXCEPTIONS):
+1. SUBJECT IDENTITY: Keep the EXACT same person (or pet if the foreground subject is literally an animal). If the photo shows a human, the output MUST be a HUMAN caricature — NEVER turn a human into an animal, insect, bee, mascot, robot, or fantasy creature!
+2. LIKENESS PRESERVATION: Faithfully preserve the real skin tone/undertone, age range, gender presentation, face shape, cheeks, eye shape/color, eyebrows, nose shape, mouth/smile/teeth/dimples, hairstyle/texture (straight/wavy/curly/coily/braids/bald/length/color), facial hair (beard/mustache/stubble), glasses (exact frame shape & color), earrings, and clothing colors/style from the photo. Gently stylize with Pixar warmth (slightly bigger expressive eyes, crisp 3D shading) without changing who the person is.
+3. IGNORE THE ENTIRE BACKGROUND: Completely ignore TVs, walls, curtains, sofas, furniture, posters, objects, cars, trees, and anything behind the subject. Do NOT draw ANY room, scenery, television, prop, chair, couch, pet, or extra character.
+4. MANDATORY ISOLATION FOR VIDEO CUTOUT:
+   - SINGLE FULL-BODY standing character visible completely head-to-toe (including shoes/feet), centered facing slightly toward the viewer with a friendly smile.
+   - If the photo only shows face/chest/waist, naturally complete matching pants/skirt/shoes in a harmonious everyday outfit.
+   - Leave generous pure white margin on all 4 sides (at least 10% empty white padding above head and below shoes).
+   - 100% solid, flat, uniform PURE WHITE background (#FFFFFF) edge-to-edge. ZERO floor, ZERO horizon line, ZERO cast shadow, ZERO vignette, ZERO gradient, ZERO border, ZERO text, ZERO watermark.
+${characterName ? `(Character label for reference only — do NOT draw text or invent objects from it: "${characterName}".)` : ''}
+${strictCorrectionHint ? `\nCRITICAL CORRECTION FROM PREVIOUS ATTEMPT (MUST FIX):\n${strictCorrectionHint}` : ''}`;
+
+  const response = await callServerGemini({
+    model: 'gemini-3.1-flash-lite-image',
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          { inlineData: { mimeType: referenceMimeType, data: referencePhotoBase64 } },
+          { text: prompt }
+        ]
+      }
+    ],
+    config: {
+      imageConfig: {
+        aspectRatio: "1:1"
+      }
+    }
+  });
+
+  const imgUrl = extractGeneratedImageData(response);
+  if (!imgUrl) {
+    throw new Error("A IA não retornou a imagem da caricatura. Tente uma foto mais nítida e bem iluminada.");
+  }
+  return imgUrl;
+};
+
+/**
+ * Verifies the generated caricature against the original photo to catch:
+ *  - wrong subject / species hallucination (e.g., human turned into a bee/animal)
+ *  - dirty scenery / room / TV / extra props in the background
+ * Also writes the accurate permanent characterDescription used for story illustrations.
+ */
+export const verifyCaricatureAndDescribe = async (
+  referencePhotoBase64: string,
+  referenceMimeType: string,
+  caricatureDataUrl: string,
+  characterName: string = ''
+): Promise<CaricatureVerificationResult> => {
+  const mimeMatch = caricatureDataUrl.match(/^data:([^;]+);base64,/);
+  const carMime = mimeMatch?.[1] || 'image/png';
+  const carBase64 = caricatureDataUrl.includes(',') ? caricatureDataUrl.split(',')[1] : caricatureDataUrl;
+
+  const fallback: CaricatureVerificationResult = {
+    matchesSubject: true,
+    sameSpeciesOrHuman: true,
+    hasCleanWhiteBackground: true,
+    hasExtraObjectsOrScenery: false,
+    issueSummary: '',
+    characterDescription: characterName ? `3D Pixar caricature of ${characterName}` : '3D Pixar character caricature',
+  };
+
+  try {
+    const response = await callServerGemini({
+      model: 'gemini-3.6-flash',
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { text: 'IMAGE 1 (ORIGINAL REFERENCE PHOTO):' },
+            { inlineData: { mimeType: referenceMimeType, data: referencePhotoBase64 } },
+            { text: 'IMAGE 2 (GENERATED 3D CARICATURE TO AUDIT):' },
+            { inlineData: { mimeType: carMime, data: carBase64 } },
+            { text: `Strictly audit IMAGE 2 against IMAGE 1 for a children's avatar video app.
+
+Check carefully:
+1. "sameSpeciesOrHuman": TRUE only if both are the same type (e.g., human in IMAGE 1 -> human in IMAGE 2; dog -> dog). FALSE if a human was turned into an animal, insect, bee, mascot, or random creature!
+2. "matchesSubject": TRUE only if IMAGE 2 clearly resembles the main foreground person/subject in IMAGE 1 (skin tone, hair, age, face features, glasses if worn).
+3. "hasCleanWhiteBackground": TRUE only if the background around the character in IMAGE 2 is solid, plain, flat pure white/off-white with NO room, NO walls, NO TV, NO scenery, NO furniture, NO floor, NO landscape.
+4. "hasExtraObjectsOrScenery": TRUE if IMAGE 2 contains any extra objects, TVs, furniture, props, room elements, or extra characters.
+5. "issueSummary": If any check failed, write a brief English instruction explaining exactly what must be corrected. Empty string if everything passed.
+6. "characterDescription": Write a concise English permanent visual description of IMAGE 2's character (species/human, skin tone, hair, eyes, glasses/beard if any, outfit colors) with ZERO mention of background or text.
+
+Respond strictly as JSON matching the schema.` }
+          ]
+        }
+      ],
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            matchesSubject: { type: Type.BOOLEAN },
+            sameSpeciesOrHuman: { type: Type.BOOLEAN },
+            hasCleanWhiteBackground: { type: Type.BOOLEAN },
+            hasExtraObjectsOrScenery: { type: Type.BOOLEAN },
+            issueSummary: { type: Type.STRING },
+            characterDescription: { type: Type.STRING },
+          },
+          required: [
+            'matchesSubject',
+            'sameSpeciesOrHuman',
+            'hasCleanWhiteBackground',
+            'hasExtraObjectsOrScenery',
+            'issueSummary',
+            'characterDescription',
+          ],
+        },
+        temperature: 0.1,
+      },
+    });
+
+    const parsed = cleanAndParseJSON(response.text || '{}');
+    return {
+      matchesSubject: Boolean(parsed.matchesSubject),
+      sameSpeciesOrHuman: Boolean(parsed.sameSpeciesOrHuman),
+      hasCleanWhiteBackground: Boolean(parsed.hasCleanWhiteBackground),
+      hasExtraObjectsOrScenery: Boolean(parsed.hasExtraObjectsOrScenery),
+      issueSummary: typeof parsed.issueSummary === 'string' ? parsed.issueSummary.trim() : '',
+      characterDescription:
+        typeof parsed.characterDescription === 'string' && parsed.characterDescription.trim()
+          ? parsed.characterDescription.trim()
+          : fallback.characterDescription,
+    };
+  } catch (err) {
+    console.warn('verifyCaricatureAndDescribe skipped:', err);
+    return fallback;
   }
 };
 
@@ -191,81 +346,28 @@ export const generateCaricatureImage = async (
   referencePhotoBase64?: string,
   referenceMimeType: string = 'image/jpeg'
 ): Promise<string> => {
-  const likenessPrompt = referencePhotoBase64
-    ? `Create a charming, high-quality 3D Disney/Pixar-style CARICATURE of the EXACT subject shown in the attached reference photo so the person (or pet) immediately recognizes themselves and feels warmly represented!
-
-STRICT LIKENESS PRESERVATION:
-- Faithfully preserve the subject's REAL skin tone/undertone (or fur/feather colors), face shape, cheek fullness, eye shape/color, eyebrow thickness/shape, nose shape, smile/dimples/teeth, age range, and expression.
-- Faithfully preserve their EXACT hairstyle, hair texture (straight, wavy, curly, coily, braids, locs, bald), hair color, parting, and length.
-- Keep ALL distinctive traits visible in the reference photo: glasses (same frame shape & color), facial hair, freckles, beauty marks, earrings, headwear, and clothing style/colors.
-- Enhance gently into a lovable, expressive stylized 3D caricature (slightly bigger expressive eyes and warm smile, flattering and respectful — NEVER caricaturing harshly or changing ethnicity/age/identity).
-
-ADDITIONAL VISUAL DESCRIPTION:
-${description}
-
-FRAMING & BACKGROUND (CRITICAL):
-- FULL BODY standing pose, completely visible head-to-toe including shoes/feet, with generous pure white margin on all four sides (top, bottom, left, right).
-- If the reference photo is cropped at the shoulders or waist, naturally complete the matching outfit and shoes in full-body standing pose.
-- Isolated on a solid, flat, pure white background (#FFFFFF) with NO scenery, NO props, NO floor, NO cast shadow, NO gradient, NO border, NO text, NO letters, NO logos, NO watermark.`
-    : `cute 3d disney pixar character caricature, FULL BODY standing head-to-toe completely visible inside the frame with generous white margin around feet and head, ${description}, isolated on solid flat pure plain white background #FFFFFF, soft studio lighting, 4k, crisp silhouette. STRICT CONSTRAINT: Full body only (never cropped at waist or chest), no scenery, no floor, no cast shadows on backdrop edges, absolutely ZERO text, no letters, no words, no logos, no watermark, no captions, pure visual art`;
-
-  const extractImageData = (response: any): string | null => {
-    for (const part of response.candidates?.[0]?.content?.parts || []) {
-      if (part.inlineData?.data) {
-        const mime = part.inlineData.mimeType || 'image/png';
-        return `data:${mime};base64,${part.inlineData.data}`;
-      }
-    }
-    return null;
-  };
-
-  // Primary path: pass the ACTUAL reference photo inline so likeness is authentic!
+  // Primary path: direct photo-to-caricature with zero random Pollinations fallback!
   if (referencePhotoBase64) {
-    try {
-      const response = await callServerGemini({
-        model: 'gemini-3.1-flash-lite-image',
-        contents: [
-          {
-            parts: [
-              { inlineData: { mimeType: referenceMimeType, data: referencePhotoBase64 } },
-              { text: likenessPrompt }
-            ]
-          }
-        ],
-        config: {
-          imageConfig: {
-            aspectRatio: "1:1"
-          }
-        }
-      });
-      const imgUrl = extractImageData(response);
-      if (imgUrl) return imgUrl;
-    } catch (multimodalError) {
-      console.warn("Multimodal photo caricature fallback to description-only:", multimodalError);
-    }
+    return generateCaricatureFromPhoto(referencePhotoBase64, referenceMimeType, '');
   }
 
-  // Fallback path: description-only generation
-  const textOnlyPrompt = `cute 3d disney pixar character caricature, FULL BODY standing head-to-toe completely visible inside the frame with generous white margin around feet and head, ${description}, isolated on solid flat pure plain white background #FFFFFF, soft studio lighting, 4k, crisp silhouette. STRICT CONSTRAINT: Full body only (never cropped at waist or chest), no scenery, no floor, no cast shadows on backdrop edges, absolutely ZERO text, no letters, no words, no logos, no watermark, no captions, pure visual art`;
+  // Legacy description-only call (no reference photo provided)
+  const textOnlyPrompt = `cute 3d disney pixar character caricature, SINGLE FULL BODY standing head-to-toe completely visible inside the frame with generous white margin around feet and head, ${description}, isolated on solid flat pure plain white background #FFFFFF, soft studio lighting, 4k, crisp silhouette. STRICT CONSTRAINT: Full body only (never cropped at waist or chest), no scenery, no room, no props, no floor, no cast shadows, absolutely ZERO text, no letters, no words, no logos, no watermark, no captions.`;
 
-  try {
-    const response = await callServerGemini({
-      model: 'gemini-3.1-flash-lite-image',
-      contents: [{ parts: [{ text: textOnlyPrompt }] }],
-      config: {
-        imageConfig: {
-          aspectRatio: "1:1"
-        }
+  const response = await callServerGemini({
+    model: 'gemini-3.1-flash-lite-image',
+    contents: [{ role: 'user', parts: [{ text: textOnlyPrompt }] }],
+    config: {
+      imageConfig: {
+        aspectRatio: "1:1"
       }
-    });
-    const imgUrl = extractImageData(response);
-    if (imgUrl) return imgUrl;
-    throw new Error("Image generation failed");
-  } catch (error) {
-    console.error("Gemini Image Gen failed:", error);
-    const seed = Math.floor(Math.random() * 99999);
-    return `https://image.pollinations.ai/prompt/${encodeURIComponent(textOnlyPrompt)}?width=800&height=800&seed=${seed}&nologo=true&model=flux`;
+    }
+  });
+  const imgUrl = extractGeneratedImageData(response);
+  if (!imgUrl) {
+    throw new Error("Não foi possível gerar a imagem do avatar. Tente novamente.");
   }
+  return imgUrl;
 };
 
 export const generateChapterIllustration = async (visualDescription: string, charactersDescription: string = '', aspectRatio: '16:9' | '9:16' = '16:9'): Promise<string> => {

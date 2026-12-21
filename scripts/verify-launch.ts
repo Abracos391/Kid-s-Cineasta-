@@ -188,6 +188,9 @@ const avatarCreator = readText('pages/AvatarCreator.tsx');
 assert(avatarCreator.includes('<canvas ref={canvasRef}'), 'AvatarCreator deve renderizar <canvas ref={canvasRef}>');
 assert(avatarCreator.includes('dataset.cameraOpen'), 'AvatarCreator deve sinalizar câmera aberta para esconder balão flutuante');
 assert(avatarCreator.includes('nativeCameraInputRef'), 'AvatarCreator deve oferecer fallback nativo de câmera');
+assert(avatarCreator.includes('generateCaricatureFromPhoto'), 'AvatarCreator deve chamar geração direta a partir da foto real');
+assert(avatarCreator.includes('verifyCaricatureAndDescribe'), 'AvatarCreator deve auditar semelhança e fundo branco antes de salvar');
+assert(avatarCreator.includes('Foto Original'), 'AvatarCreator deve exibir foto original ao lado para comparação');
 
 const tutorialWidget = readText('components/TutorialWidget.tsx');
 assert(tutorialWidget.includes('camera-modal-toggle'), 'TutorialWidget deve se esconder durante captura de foto');
@@ -203,6 +206,12 @@ assert(player.includes('effectsEnabled'), 'CineastaPlayer deve permitir ligar/de
 
 const geminiSvc = readText('services/geminiService.ts');
 assert(geminiSvc.includes('referencePhotoBase64'), 'generateCaricatureImage deve receber a foto real de referência');
+assert(geminiSvc.includes('generateCaricatureFromPhoto'), 'geminiService deve exportar geração direta da foto real');
+assert(geminiSvc.includes('verifyCaricatureAndDescribe'), 'geminiService deve exportar auditoria de semelhança e fundo branco');
+const carStart = geminiSvc.indexOf('export const generateCaricatureFromPhoto');
+const carEnd = geminiSvc.indexOf('export const generateChapterIllustration');
+const carBlock = carStart >= 0 && carEnd > carStart ? geminiSvc.slice(carStart, carEnd) : '';
+assert(carBlock.length > 0 && !carBlock.includes('pollinations'), 'Bloco de caricatura NÃO pode cair em Pollinations aleatório!');
 assert(!/AIza[0-9A-Za-z\-_]{20,}/.test(geminiSvc), 'geminiService não pode conter API key hardcoded');
 
 const serverTs = readText('server.ts');

@@ -2,12 +2,57 @@ import React, { useState, useRef, useEffect } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import Button from '../components/ui/Button';
 import Card from '../components/ui/Card';
-import { analyzeFaceForAvatar, generateCaricatureImage } from '../services/geminiService';
+import {
+  generateCaricatureFromPhoto,
+  verifyCaricatureAndDescribe,
+} from '../services/geminiService';
 import { dbService } from '../services/dbService';
 import { Avatar } from '../types';
 import { useAuth } from '../context/AuthContext';
 import { preloadImageSafe } from '../services/cineastaMotionEngine';
 import { processAvatarCutout } from '../services/characterParadeEngine';
+
+const normalizePhotoDataUrl = async (dataUrl: string, maxSide = 1024): Promise<{ mimeType: string; base64: string }> => {
+  try {
+    const img = await preloadImageSafe(dataUrl);
+    const rawW = img.naturalWidth || img.width || 0;
+    const rawH = img.naturalHeight || img.height || 0;
+    if (!rawW || !rawH) throw new Error('Invalid image dimensions');
+    const scale = Math.min(1, maxSide / Math.max(rawW, rawH));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(rawW * scale));
+    canvas.height = Math.max(1, Math.round(rawH * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas unavailable');
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const compressed = canvas.toDataURL('image/jpeg', 0.88);
+    return {
+      mimeType: 'image/jpeg',
+      base64: compressed.includes(',') ? compressed.split(',')[1] : compressed,
+    };
+  } catch {
+    const mimeMatch = dataUrl.match(/^data:([^;]+);base64,/);
+    return {
+      mimeType: mimeMatch?.[1] || 'image/jpeg',
+      base64: dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl,
+    };
+  }
+};
+
+const exportCompactSpriteUrl = (cutoutCanvas: HTMLCanvasElement, maxSpriteSide = 384): string | undefined => {
+  const cw = cutoutCanvas.width;
+  const ch = cutoutCanvas.height;
+  if (cw <= 0 || ch <= 0) return undefined;
+  const scale = Math.min(1, maxSpriteSide / Math.max(cw, ch));
+  const outCanvas = document.createElement('canvas');
+  outCanvas.width = Math.max(1, Math.round(cw * scale));
+  outCanvas.height = Math.max(1, Math.round(ch * scale));
+  const outCtx = outCanvas.getContext('2d');
+  if (!outCtx) return undefined;
+  outCtx.drawImage(cutoutCanvas, 0, 0, outCanvas.width, outCanvas.height);
+  const candidateUrl = outCanvas.toDataURL('image/png');
+  return candidateUrl.length < 450_000 ? candidateUrl : undefined;
+};
 
 const AvatarCreator: React.FC = () => {
   const navigate = useNavigate();
@@ -29,6 +74,8 @@ const AvatarCreator: React.FC = () => {
   const [isCameraReady, setIsCameraReady] = useState(false);
   const [isFlashing, setIsFlashing] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const [processError, setProcessError] = useState<string | null>(null);
+  const [isVerifiedClean, setIsVerifiedClean] = useState(false);
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
   const [errors, setErrors] = useState<{name?: string, image?: string}>({});
 
@@ -182,79 +229,121 @@ const AvatarCreator: React.FC = () => {
   };
 
   const processImage = async () => {
-    const newErrors: any = {};
+    const newErrors: { name?: string; image?: string } = {};
     if (!name.trim()) newErrors.name = "O personagem precisa de um nome!";
     if (!preview) newErrors.image = "Precisamos de uma foto para começar!";
     
     if (Object.keys(newErrors).length > 0) {
-        setErrors(newErrors);
-        return;
+      setErrors(newErrors);
+      return;
     }
 
     if (!user) {
-        alert("Erro crítico: Usuário não identificado. Faça login novamente.");
-        navigate('/auth');
-        return;
+      setProcessError("Sessão expirada. Faça login novamente para salvar seu avatar.");
+      navigate('/auth');
+      return;
     }
 
+    setProcessError(null);
     setStep('processing');
 
     try {
-      setStatusMsg("🧐 Estudando seus traços para ficar bem parecido com você...");
-      const dataUrl = preview!;
-      const mimeMatch = dataUrl.match(/^data:([^;]+);base64,/);
-      const mimeType = mimeMatch?.[1] || 'image/jpeg';
-      const base64Data = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
-      const description = await analyzeFaceForAvatar(base64Data, name, mimeType);
-      
-      setStatusMsg("🎨 Criando sua caricatura 3D fiel à foto...");
-      const cartoonUrl = await generateCaricatureImage(description, base64Data, mimeType);
+      setStatusMsg("📷 Preparando sua foto...");
+      const { mimeType, base64: base64Data } = await normalizePhotoDataUrl(preview!, 1024);
 
-      setStatusMsg("✂️ Preparando miniatura transparente para os vídeos...");
-      let spriteUrl: string | undefined;
-      try {
-        const loadedImg = await preloadImageSafe(cartoonUrl);
+      let chosenCartoonUrl = '';
+      let chosenSpriteUrl: string | undefined;
+      let chosenDescription = `3D Pixar caricature of ${name.trim()}`;
+      let passedAllChecks = false;
+      let correctionHint = '';
+
+      const MAX_ATTEMPTS = 2;
+      for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+        setStatusMsg(
+          attempt === 1
+            ? "🎨 Criando sua caricatura 3D fiel à sua foto..."
+            : "✨ Ajustando semelhança e limpando totalmente o fundo..."
+        );
+
+        const candidateUrl = await generateCaricatureFromPhoto(
+          base64Data,
+          mimeType,
+          name.trim(),
+          correctionHint
+        );
+
+        setStatusMsg("🔍 Conferindo se ficou parecido com você e sem fundo...");
+        const loadedImg = await preloadImageSafe(candidateUrl);
         const cutout = processAvatarCutout(loadedImg);
-        if (cutout.mode === 'transparent_sprite' && cutout.canvas) {
-          const maxSpriteSide = 384;
-          const cw = cutout.canvas.width;
-          const ch = cutout.canvas.height;
-          if (cw > 0 && ch > 0) {
-            const scale = Math.min(1, maxSpriteSide / Math.max(cw, ch));
-            const outCanvas = document.createElement('canvas');
-            outCanvas.width = Math.max(1, Math.round(cw * scale));
-            outCanvas.height = Math.max(1, Math.round(ch * scale));
-            const outCtx = outCanvas.getContext('2d');
-            if (outCtx) {
-              outCtx.drawImage(cutout.canvas, 0, 0, outCanvas.width, outCanvas.height);
-              const candidateUrl = outCanvas.toDataURL('image/png');
-              if (candidateUrl.length < 450_000) {
-                spriteUrl = candidateUrl;
-              }
-            }
-          }
+        const spriteCandidate =
+          cutout.mode === 'transparent_sprite' && cutout.canvas
+            ? exportCompactSpriteUrl(cutout.canvas, 384)
+            : undefined;
+
+        const audit = await verifyCaricatureAndDescribe(
+          base64Data,
+          mimeType,
+          candidateUrl,
+          name.trim()
+        );
+
+        const cutoutClean = Boolean(spriteCandidate);
+        const subjectOk = audit.sameSpeciesOrHuman && audit.matchesSubject;
+        const backgroundOk = audit.hasCleanWhiteBackground && !audit.hasExtraObjectsOrScenery && cutoutClean;
+
+        if (audit.characterDescription) {
+          chosenDescription = audit.characterDescription;
         }
-      } catch (spriteErr) {
-        console.warn("Não foi possível gerar sprite transparente antecipado; usando fallback automático no player.", spriteErr);
+        chosenCartoonUrl = candidateUrl;
+        chosenSpriteUrl = spriteCandidate;
+
+        if (subjectOk && backgroundOk) {
+          passedAllChecks = true;
+          break;
+        }
+
+        // Build targeted correction instruction for Attempt 2
+        const issues: string[] = [];
+        if (!audit.sameSpeciesOrHuman) {
+          issues.push('MUST remain the exact same species/HUMAN as the photo. Do NOT draw any animal, insect, bee, mascot, or random creature.');
+        }
+        if (!audit.matchesSubject) {
+          issues.push('MUST closely resemble the exact face, skin tone, hair, age, glasses, and clothes of the person in the photo.');
+        }
+        if (!backgroundOk) {
+          issues.push('MUST have a 100% solid, flat, pure white #FFFFFF background edge-to-edge. ZERO room, ZERO TV, ZERO furniture, ZERO scenery, ZERO shadows, ZERO extra objects.');
+        }
+        if (audit.issueSummary) {
+          issues.push(audit.issueSummary);
+        }
+        correctionHint = issues.join(' ');
+
+        // If on the final attempt it STILL turned the person into a totally different creature/species, refuse to save bogus art!
+        if (attempt === MAX_ATTEMPTS && !audit.sameSpeciesOrHuman) {
+          throw new Error(
+            'A IA não conseguiu manter a sua aparência fiel desta vez. Tire uma foto de rosto/busto bem iluminada, de frente e sem objetos muito perto, e tente novamente.'
+          );
+        }
       }
 
-      setStatusMsg("☁️ Salvando no banco de dados...");
-      
+      setStatusMsg("☁️ Salvando sua caricatura na biblioteca...");
+
       const newAvatar: Avatar = {
         id: crypto.randomUUID(),
         name: name.trim(),
-        imageUrl: cartoonUrl,
-        ...(spriteUrl ? { spriteUrl } : {}),
-        description
+        imageUrl: chosenCartoonUrl,
+        ...(chosenSpriteUrl ? { spriteUrl: chosenSpriteUrl } : {}),
+        description: chosenDescription,
       };
-      
+
       await dbService.saveAvatar(user.id, newAvatar);
-      
+
+      setIsVerifiedClean(passedAllChecks);
       setGeneratedAvatar(newAvatar);
       setStep('result');
     } catch (error: any) {
       console.error("Erro no processamento:", error);
-      alert(`Ocorreu um erro ao criar o avatar: ${error.message}`);
+      setProcessError(error?.message || "Não conseguimos criar sua caricatura agora. Tente novamente.");
       setStep('upload');
     }
   };
@@ -358,7 +447,13 @@ const AvatarCreator: React.FC = () => {
             {errors.image && <p className="text-red-500 font-bold text-center text-sm animate-pulse">⚠️ {errors.image}</p>}
           </div>
 
-          <div className="flex justify-center pt-4">
+          {processError && (
+            <div className="bg-red-50 border-3 border-red-500 text-red-900 rounded-2xl p-4 text-sm font-bold text-center">
+              ⚠️ {processError}
+            </div>
+          )}
+
+          <div className="flex justify-center pt-2">
             <Button 
               onClick={processImage} 
               variant="primary" 
@@ -453,40 +548,68 @@ const AvatarCreator: React.FC = () => {
         <div className="flex flex-col items-center space-y-6 animate-fade-in">
           
           <div className="text-center w-full">
-             <h2 className="font-heading text-4xl text-white text-stroke-black mb-4 animate-bounce-slow">
+             <h2 className="font-heading text-4xl text-white text-stroke-black mb-2 animate-bounce-slow">
                Ficou Incrível! 🤩
              </h2>
+             <p className="text-sm font-bold text-white drop-shadow">
+               Compare sua foto original com a caricatura recortada para os vídeos:
+             </p>
           </div>
 
-          {/* ESTE É O CARTÃO GRANDE COM A FOTO - O QUE VOCÊ QUERIA */}
-          <div className="relative transform hover:scale-105 transition-transform duration-300 z-10">
-             <Card color="white" className="p-4 rotate-2 shadow-2xl max-w-sm">
-               <div className="border-4 border-black rounded-xl overflow-hidden bg-gradient-to-b from-sky-50 to-amber-50 flex items-center justify-center p-2">
-                   <img 
-                      src={generatedAvatar.spriteUrl || generatedAvatar.imageUrl} 
-                      alt="Avatar gerado" 
-                      className="w-full h-auto max-h-80 object-contain" 
-                    />
-               </div>
-               <h2 className="font-heading text-4xl text-cartoon-purple text-center mt-4 mb-2 drop-shadow-sm">
-                  {generatedAvatar.name}
-               </h2>
-             </Card>
+          <div className="flex flex-col sm:flex-row items-center justify-center gap-6 z-10">
+            {preview && (
+              <div className="bg-white border-4 border-black rounded-2xl p-2 shadow-cartoon text-center w-32 shrink-0 -rotate-2">
+                <img
+                  src={preview}
+                  alt="Foto original"
+                  className="w-full aspect-square object-cover rounded-xl border-2 border-gray-200"
+                />
+                <span className="text-[11px] font-bold text-gray-700 block mt-1">Foto Original</span>
+              </div>
+            )}
+
+            <div className="relative transform hover:scale-105 transition-transform duration-300">
+               <Card color="white" className="p-4 rotate-1 shadow-2xl max-w-xs sm:max-w-sm">
+                 <div className="border-4 border-black rounded-xl overflow-hidden bg-gradient-to-b from-sky-50 to-amber-50 flex items-center justify-center p-2 min-h-[240px]">
+                     <img 
+                        src={generatedAvatar.spriteUrl || generatedAvatar.imageUrl} 
+                        alt="Avatar gerado" 
+                        className="w-full h-auto max-h-80 object-contain" 
+                      />
+                 </div>
+                 <h2 className="font-heading text-3xl text-cartoon-purple text-center mt-3 mb-1 drop-shadow-sm">
+                    {generatedAvatar.name}
+                 </h2>
+               </Card>
+            </div>
           </div>
           
-          <div className="bg-white/90 backdrop-blur-sm border-2 border-black text-gray-800 px-6 py-2 rounded-full font-bold text-sm shadow-sm">
-              {generatedAvatar.spriteUrl
-                ? '✓ Caricatura fiel + miniatura transparente prontas'
-                : '✅ Personagem salvo na biblioteca'}
+          <div className={`backdrop-blur-sm border-2 border-black px-6 py-2 rounded-full font-bold text-sm shadow-sm ${
+            isVerifiedClean && generatedAvatar.spriteUrl
+              ? 'bg-emerald-50 text-emerald-900'
+              : 'bg-amber-50 text-amber-900'
+          }`}>
+              {isVerifiedClean && generatedAvatar.spriteUrl
+                ? '✓ Semelhança confirmada + fundo limpo transparente prontos'
+                : generatedAvatar.spriteUrl
+                ? '✓ Miniatura transparente salva (se quiser, clique em Refazer)'
+                : '⚠️ Salvo, mas recomendamos clicar em Refazer para isolar melhor o fundo'}
           </div>
           
-          <div className="flex flex-col sm:flex-row justify-center gap-6 mt-4 w-full max-w-lg">
+          <div className="flex flex-col sm:flex-row justify-center gap-3 mt-2 w-full max-w-xl">
             <Button 
-                onClick={() => { setGeneratedAvatar(null); setName(''); setPreview(null); setStep('upload'); }} 
+                onClick={processImage} 
                 variant="secondary"
                 className="flex-1"
             >
-              🔄 Criar Outro
+              🔁 Refazer Caricatura
+            </Button>
+            <Button 
+                onClick={() => { setGeneratedAvatar(null); setName(''); setPreview(null); setProcessError(null); setStep('upload'); }} 
+                variant="secondary"
+                className="flex-1"
+            >
+              📸 Outra Foto
             </Button>
             <Button 
                 onClick={finishCreation} 
