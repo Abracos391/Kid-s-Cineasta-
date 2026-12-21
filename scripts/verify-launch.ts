@@ -204,7 +204,7 @@ assert(player.includes('preloadParadeVehicleSprites'), 'CineastaPlayer deve pré
 assert(player.includes('preloadStoryEffectSprites'), 'CineastaPlayer deve pré-carregar efeitos 3D');
 assert(player.includes('effectsEnabled'), 'CineastaPlayer deve permitir ligar/desligar efeitos sincronizados');
 assert(player.includes('voicePrepProgress') && player.includes('cancelExportRef'), 'CineastaPlayer deve exibir progresso real e botão cancelar durante preparo de vozes');
-assert(player.includes('CONCURRENCY = Math.min(3'), 'CineastaPlayer deve gerar vozes com concorrência controlada (3x)');
+assert(player.includes('CONCURRENCY = Math.min(2'), 'CineastaPlayer deve gerar vozes com concorrência segura (2x)');
 assert(player.includes('withTimeout('), 'CineastaPlayer deve aplicar timeout em AudioContext e preloads de exportação');
 
 const geminiSvc = readText('services/geminiService.ts');
@@ -221,6 +221,7 @@ const serverTs = readText('server.ts');
 assert(serverTs.includes('ALLOWED_GEMINI_MODELS'), 'server.ts deve manter allowlist de modelos Gemini');
 assert(serverTs.includes('process.env.GEMINI_API_KEY'), 'server.ts deve ler chave Gemini apenas de process.env');
 assert(serverTs.includes('process.env.API_KEY'), 'server.ts deve aceitar API_KEY do Render além de GEMINI_API_KEY');
+assert(serverTs.includes('ttsModelCooldownUntil'), 'server.ts deve manter failover automático e cooldown 429 entre modelos TTS');
 assert(!/AIza[0-9A-Za-z\-_]{20,}/.test(serverTs), 'server.ts não pode conter API key hardcoded');
 
 console.log('✅ Todos os guardas de regressão de câmera, áudio, plano pago, segurança e biblioteca passaram.');

@@ -100,6 +100,10 @@ const handleGenAIError = (error: any) => {
   }
 
   console.error("Gemini Error Raw:", error);
+  const rawMessage = typeof error?.message === 'string' ? error.message.trim() : '';
+  if (rawMessage && rawMessage.length > 5 && rawMessage.length < 220 && !rawMessage.startsWith('{')) {
+    throw new Error(rawMessage);
+  }
   throw new Error("Ocorreu um erro na comunicação com a IA. Tente novamente.");
 };
 
@@ -782,6 +786,7 @@ export const callServerGeminiTTS = async (payload: {
         const status = Number(data?.status || res.status);
         const err: any = new Error(data?.error || `Erro na síntese de voz (HTTP ${status})`);
         err.status = status;
+        err.retryAfterSec = Number(data?.retryAfterSec || 0);
 
         const isAuthOrInvalid =
           status === 400 || status === 401 || status === 403 ||
@@ -813,7 +818,11 @@ export const callServerGeminiTTS = async (payload: {
       lastError = err;
     }
 
-    await sleep(700);
+    const retryWaitMs =
+      lastError?.status === 429 && lastError?.retryAfterSec > 0
+        ? Math.min(lastError.retryAfterSec * 1000, 12000)
+        : 900;
+    await sleep(retryWaitMs);
   }
 
   throw lastError || new Error('Falha ao gerar áudio após tentativas.');
@@ -825,9 +834,10 @@ export const generateSpeech = async (text: string, voiceName: string = 'Kore'): 
 
   try {
     const response = await callServerGeminiTTS({
-      model: 'gemini-3.1-flash-tts-preview',
+      model: 'gemini-3.8-flash-lite-tts',
       text: cleanSpeechText,
       voiceName,
+      language: 'pt-BR',
     });
 
     if (response.audioBase64) return response.audioBase64;
@@ -842,7 +852,7 @@ export const generateSpeech = async (text: string, voiceName: string = 'Kore'): 
 export const generateDialogueTurnAudio = async (
   turn: Pick<DialogueTurn, 'text' | 'speakerName' | 'speakerType' | 'emotion' | 'voiceName'>,
   fallbackVoice: string = 'Kore',
-  preferredModel: 'gemini-3.1-flash-tts-preview' | 'gemini-3.8-flash-lite-tts' = 'gemini-3.1-flash-tts-preview'
+  preferredModel: 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts' | 'gemini-3.1-flash-tts-preview' = 'gemini-3.8-flash-lite-tts'
 ): Promise<{
   audioBase64: string;
   model: string;

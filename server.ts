@@ -148,7 +148,16 @@ async function startServer() {
     }
   });
 
-  // Server-side expressive TTS endpoint supporting Gemini 3.1 Preview and Gemini 3.8 TTS (v1beta)
+  // Track per-model 429 cooldown timestamps so batch exports immediately skip rate-limited models
+  const ttsModelCooldownUntil = new Map<string, number>();
+
+  const parseRetryDelaySec = (rawMsg: string): number => {
+    const match = String(rawMsg || "").match(/retry(?:Delay["']?\s*[:=]\s*["']?|\s+in\s+)(\d+(?:\.\d+)?)s/i);
+    const parsed = match ? Math.ceil(Number(match[1])) : 0;
+    return Number.isFinite(parsed) && parsed > 0 ? Math.min(parsed, 120) : 35;
+  };
+
+  // Server-side expressive TTS endpoint with automatic multi-model failover & 429 cooldown
   app.post("/api/gemini/tts", async (req, res) => {
     try {
       const apiKey = getServerGeminiApiKey();
@@ -161,7 +170,7 @@ async function startServer() {
       }
 
       const {
-        model = "gemini-3.1-flash-tts-preview",
+        model = "gemini-3.8-flash-lite-tts",
         text,
         voiceName = "Kore",
         style,
@@ -175,18 +184,28 @@ async function startServer() {
         "gemini-3.8-flash-tts",
       ]);
 
-      if (!allowedTtsModels.has(model)) {
-        res.status(400).json({ error: `Modelo TTS não permitido: ${String(model)}` });
+      const requestedModel = allowedTtsModels.has(model) ? String(model) : "gemini-3.8-flash-lite-tts";
+      const safeVoiceName =
+        typeof voiceName === "string" && /^[A-Za-z]{2,32}$/.test(voiceName.trim())
+          ? voiceName.trim().charAt(0).toUpperCase() + voiceName.trim().slice(1).toLowerCase()
+          : "Kore";
+
+      const isMultiSpeaker =
+        Array.isArray(multiSpeaker?.turns) && multiSpeaker.turns.length > 0;
+
+      if (!isMultiSpeaker && (!text || typeof text !== "string" || !text.trim())) {
+        res.status(400).json({ error: "Texto obrigatório para geração de voz." });
         return;
       }
 
-      // Gemini 3.8 TTS via Interactions API (v1beta)
-      if (model === "gemini-3.8-flash-lite-tts" || model === "gemini-3.8-flash-tts") {
+      const cleanText = String(text || "").trim();
+
+      const runInteractionsTts = async (targetModel: string) => {
         const audioAi = getServerAudioAI()!;
         let input: any[];
         let speechConfig: any;
 
-        if (Array.isArray(multiSpeaker?.turns) && multiSpeaker.turns.length > 0 && model === "gemini-3.8-flash-tts") {
+        if (isMultiSpeaker && targetModel === "gemini-3.8-flash-tts") {
           input = multiSpeaker.turns.map((turn: any) => ({
             type: "text",
             text: `${turn.speaker}: ${String(turn.text || "").trim()}`,
@@ -201,18 +220,14 @@ async function startServer() {
           speechConfig = {
             speakers: (multiSpeaker.speakers || []).map((s: any) => ({
               speaker: s.speaker,
-              voice: s.voice || "Kore",
+              voice: s.voice || safeVoiceName,
             })),
           };
         } else {
-          if (!text || typeof text !== "string" || !text.trim()) {
-            res.status(400).json({ error: "Texto obrigatório para geração de voz." });
-            return;
-          }
           input = [
             {
               type: "text",
-              text: text.trim(),
+              text: cleanText,
               annotations: [
                 {
                   type: "speech_metadata",
@@ -221,11 +236,11 @@ async function startServer() {
               ],
             },
           ];
-          speechConfig = [{ language, voice: voiceName }];
+          speechConfig = [{ language, voice: safeVoiceName }];
         }
 
         const interaction = await (audioAi as any).interactions.create({
-          model,
+          model: targetModel,
           input,
           response_format: {
             type: "audio",
@@ -239,76 +254,140 @@ async function startServer() {
         });
 
         const audioData = interaction?.output_audio?.data;
-        if (!audioData) {
-          res.status(500).json({ error: "Áudio não retornado pelo modelo TTS." });
-          return;
+        if (!audioData || typeof audioData !== "string" || audioData.length < 32) {
+          throw Object.assign(new Error(`Áudio vazio retornado por ${targetModel}.`), { status: 502 });
         }
 
-        res.json({
+        return {
           audioBase64: audioData,
-          mimeType: interaction?.output_audio?.mime_type || "audio/l16",
+          mimeType: interaction?.output_audio?.mime_type || "audio/l16; rate=24000; channels=1",
           sampleRate: 24000,
-          model,
+          model: targetModel,
           usageMetadata: interaction?.usage || interaction?.usage_metadata || null,
+        };
+      };
+
+      const runPreview31Tts = async () => {
+        const ai = getServerGenAI()!;
+        const promptText = style
+          ? `Fale em português do Brasil com tom ${style}, respeitando pausas e pontuação natural:\n${cleanText}`
+          : cleanText;
+
+        const speechConfig: any =
+          Array.isArray(multiSpeaker?.speakers) && multiSpeaker.speakers.length >= 2
+            ? {
+                multiSpeakerVoiceConfig: {
+                  speakerVoiceConfigs: multiSpeaker.speakers.map((s: any) => ({
+                    speaker: s.speaker,
+                    voiceConfig: {
+                      prebuiltVoiceConfig: { voiceName: s.voice || safeVoiceName },
+                    },
+                  })),
+                },
+              }
+            : {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: safeVoiceName },
+                },
+              };
+
+        const response = await ai.models.generateContent({
+          model: "gemini-3.1-flash-tts-preview",
+          contents: [{ parts: [{ text: promptText }] }],
+          config: {
+            responseModalities: ["AUDIO"],
+            speechConfig,
+          },
         });
-        return;
-      }
 
-      // Default: Gemini 3.1 Flash TTS Preview via models.generateContent (returns raw PCM 24kHz 16-bit mono)
-      const ai = getServerGenAI()!;
-      const promptText = style
-        ? `Fale em português do Brasil com tom ${style}, respeitando pausas e pontuação natural:\n${String(text || "").trim()}`
-        : String(text || "").trim();
+        const parts = response.candidates?.[0]?.content?.parts || [];
+        const audioPart = parts.find((p: any) => p?.inlineData?.data && p.inlineData.data.length >= 32);
+        const audioData = audioPart?.inlineData?.data;
+        if (!audioData) {
+          throw Object.assign(new Error("Áudio vazio ou incompleto retornado por gemini-3.1-flash-tts-preview."), {
+            status: 502,
+          });
+        }
 
-      if (!promptText) {
-        res.status(400).json({ error: "Texto obrigatório para geração de voz." });
-        return;
-      }
+        const returnedMime = audioPart?.inlineData?.mimeType || "audio/l16;rate=24000";
+        const rateMatch = returnedMime.match(/rate=(\d+)/i);
+        const parsedSampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
 
-      const speechConfig: any =
-        Array.isArray(multiSpeaker?.speakers) && multiSpeaker.speakers.length >= 2
-          ? {
-              multiSpeakerVoiceConfig: {
-                speakerVoiceConfigs: multiSpeaker.speakers.map((s: any) => ({
-                  speaker: s.speaker,
-                  voiceConfig: {
-                    prebuiltVoiceConfig: { voiceName: s.voice || "Kore" },
-                  },
-                })),
-              },
+        return {
+          audioBase64: audioData,
+          mimeType: returnedMime,
+          sampleRate: Number.isFinite(parsedSampleRate) && parsedSampleRate >= 8000 ? parsedSampleRate : 24000,
+          model: "gemini-3.1-flash-tts-preview",
+          usageMetadata: (response as any).usageMetadata || null,
+        };
+      };
+
+      // Build ordered failover list (requested first, then backups) skipping models in active 429 cooldown
+      const baseChain = isMultiSpeaker
+        ? [requestedModel, "gemini-3.8-flash-tts", "gemini-3.1-flash-tts-preview"]
+        : [requestedModel, "gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts", "gemini-3.1-flash-tts-preview"];
+      const uniqueChain = Array.from(new Set(baseChain));
+      const now = Date.now();
+      const readyModels = uniqueChain.filter((m) => (ttsModelCooldownUntil.get(m) || 0) <= now);
+      const tryOrder = readyModels.length > 0 ? readyModels : uniqueChain;
+
+      let lastErr: any = null;
+      let lastStatus = 500;
+      let minRetryAfterSec = 0;
+
+      for (const candidateModel of tryOrder) {
+        try {
+          const result =
+            candidateModel === "gemini-3.1-flash-tts-preview"
+              ? await runPreview31Tts()
+              : await runInteractionsTts(candidateModel);
+          res.json(result);
+          return;
+        } catch (err: any) {
+          const rawMsg = String(err?.message || err || "");
+          const rawStatus = Number(err?.status || err?.statusCode);
+          const isRateLimit =
+            rawStatus === 429 ||
+            rawMsg.toLowerCase().includes("429") ||
+            rawMsg.toLowerCase().includes("quota") ||
+            rawMsg.toLowerCase().includes("resource_exhausted");
+          const isAuthFatal =
+            rawStatus === 401 ||
+            rawStatus === 403 ||
+            rawMsg.toLowerCase().includes("api key not valid") ||
+            rawMsg.toLowerCase().includes("leaked");
+
+          if (isAuthFatal) {
+            res.status(rawStatus || 403).json({ error: rawMsg, status: rawStatus || 403 });
+            return;
+          }
+
+          if (isRateLimit) {
+            const delaySec = parseRetryDelaySec(rawMsg);
+            ttsModelCooldownUntil.set(candidateModel, Date.now() + delaySec * 1000);
+            if (!minRetryAfterSec || delaySec < minRetryAfterSec) {
+              minRetryAfterSec = delaySec;
             }
-          : {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName },
-              },
-            };
-
-      const response = await ai.models.generateContent({
-        model: "gemini-3.1-flash-tts-preview",
-        contents: [{ parts: [{ text: promptText }] }],
-        config: {
-          responseModalities: ["AUDIO"],
-          speechConfig,
-        },
-      });
-
-      const part = response.candidates?.[0]?.content?.parts?.[0];
-      const audioData = part?.inlineData?.data;
-      if (!audioData || typeof audioData !== "string" || audioData.length < 32) {
-        res.status(502).json({ error: "Áudio vazio ou incompleto retornado pelo modelo TTS." });
-        return;
+            console.warn(`[TTS Failover] ${candidateModel} rate-limited (429), cooldown ${delaySec}s -> trying next model`);
+            lastStatus = 429;
+          } else {
+            console.warn(`[TTS Failover] ${candidateModel} failed (${rawStatus || "err"}): ${rawMsg.slice(0, 180)}`);
+            lastStatus = rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
+          }
+          lastErr = err;
+        }
       }
 
-      const returnedMime = part?.inlineData?.mimeType || "audio/l16;rate=24000";
-      const rateMatch = returnedMime.match(/rate=(\d+)/i);
-      const parsedSampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
+      const finalMsg =
+        lastStatus === 429
+          ? `Limite de voz da API atingido temporariamente. Aguarde ~${minRetryAfterSec || 20}s e tente novamente.`
+          : String(lastErr?.message || "Erro na síntese de voz com Gemini TTS.");
 
-      res.json({
-        audioBase64: audioData,
-        mimeType: returnedMime,
-        sampleRate: Number.isFinite(parsedSampleRate) && parsedSampleRate >= 8000 ? parsedSampleRate : 24000,
-        model: "gemini-3.1-flash-tts-preview",
-        usageMetadata: (response as any).usageMetadata || null,
+      res.status(lastStatus).json({
+        error: finalMsg,
+        status: lastStatus,
+        retryAfterSec: minRetryAfterSec || undefined,
+        triedModels: tryOrder,
       });
     } catch (error: any) {
       console.error("[Gemini TTS Server Proxy] Error:", error?.message || error);

@@ -381,9 +381,9 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
       };
     }
 
-    // Controlled concurrency (3 parallel requests max) makes 20–30 turn stories ~3x faster
-    // without bursting Gemini TTS rate limits.
-    const CONCURRENCY = Math.min(3, totalTasks);
+    // Controlled concurrency (2 parallel requests max) makes 16-turn stories ~2x faster
+    // while staying comfortably within Gemini TTS rate limits (backed by server failover).
+    const CONCURRENCY = Math.min(2, totalTasks);
     let nextTaskIndex = 0;
     let completedCount = 0;
     let lastSavedAtCount = 0;
@@ -487,8 +487,8 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
         setVoiceLoadingText(progressLabel);
         setRecordStatusText(progressLabel);
 
-        // Save incrementally every 4 completed tracks so billed audio is never lost
-        if (hasUpdates && completedCount - lastSavedAtCount >= 4) {
+        // Save incrementally every 2 completed tracks so billed audio is never lost
+        if (hasUpdates && completedCount - lastSavedAtCount >= 2) {
           lastSavedAtCount = completedCount;
           await persistSnapshot(makeSnapshot());
         }
@@ -967,9 +967,10 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
         .slice(0, 4)
         .map((f) => `Cena ${f.sceneIndex + 1} (${f.speakerName})`)
         .join(', ');
+      const firstReason = prep.failedTurns[0]?.reason ? ` Motivo: ${prep.failedTurns[0].reason}` : '';
       setExportErrorMessage(
-        `Não foi possível gerar ${prep.failedTurns.length} fala(s) antes de exportar: ${sampleNames}. ` +
-          `As vozes já concluídas foram salvas — clique em "Tentar novamente" para completar e exportar sem trechos mudos.`
+        `Não foi possível gerar ${prep.failedTurns.length} fala(s) antes de exportar: ${sampleNames}.${firstReason} ` +
+          `As vozes já concluídas foram salvas — clique em "Tentar novamente" para completar e exportar.`
       );
       setRecordStatus('error');
       return;
