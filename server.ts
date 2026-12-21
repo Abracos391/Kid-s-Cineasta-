@@ -13,8 +13,17 @@ const ALLOWED_GEMINI_MODELS = new Set([
   "gemini-3.8-flash-tts",
 ]);
 
+function getServerGeminiApiKey(): string {
+  const raw =
+    process.env.GEMINI_API_KEY ||
+    process.env.API_KEY ||
+    process.env.GOOGLE_API_KEY ||
+    "";
+  return raw.replace(/^["']|["']$/g, "").trim();
+}
+
 function getServerGenAI() {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = getServerGeminiApiKey();
   if (!apiKey) {
     return null;
   }
@@ -30,7 +39,7 @@ function getServerGenAI() {
 
 // Audio TTS requires v1beta for Gemini 3.8 TTS models
 function getServerAudioAI() {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = getServerGeminiApiKey();
   if (!apiKey) {
     return null;
   }
@@ -73,7 +82,7 @@ async function startServer() {
 
   // Check if server-side Gemini API key is configured (never returns the key value)
   app.get("/api/gemini/status", (_req, res) => {
-    res.json({ configured: Boolean(process.env.GEMINI_API_KEY) });
+    res.json({ configured: Boolean(getServerGeminiApiKey()) });
   });
 
   // Server-side Gemini content generation endpoint
@@ -82,7 +91,7 @@ async function startServer() {
       const ai = getServerGenAI();
       if (!ai) {
         res.status(500).json({
-          error: "GEMINI_API_KEY não configurada no servidor. Verifique Settings > Secrets.",
+          error: "Chave Gemini (GEMINI_API_KEY ou API_KEY) não configurada no servidor. Verifique as variáveis de ambiente.",
           code: "MISSING_API_KEY",
         });
         return;
@@ -142,10 +151,10 @@ async function startServer() {
   // Server-side expressive TTS endpoint supporting Gemini 3.1 Preview and Gemini 3.8 TTS (v1beta)
   app.post("/api/gemini/tts", async (req, res) => {
     try {
-      const apiKey = process.env.GEMINI_API_KEY;
+      const apiKey = getServerGeminiApiKey();
       if (!apiKey) {
         res.status(500).json({
-          error: "GEMINI_API_KEY não configurada no servidor.",
+          error: "Chave Gemini (GEMINI_API_KEY ou API_KEY) não configurada no servidor.",
           code: "MISSING_API_KEY",
         });
         return;

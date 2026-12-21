@@ -217,6 +217,7 @@ assert(!/AIza[0-9A-Za-z\-_]{20,}/.test(geminiSvc), 'geminiService não pode cont
 const serverTs = readText('server.ts');
 assert(serverTs.includes('ALLOWED_GEMINI_MODELS'), 'server.ts deve manter allowlist de modelos Gemini');
 assert(serverTs.includes('process.env.GEMINI_API_KEY'), 'server.ts deve ler chave Gemini apenas de process.env');
+assert(serverTs.includes('process.env.API_KEY'), 'server.ts deve aceitar API_KEY do Render além de GEMINI_API_KEY');
 assert(!/AIza[0-9A-Za-z\-_]{20,}/.test(serverTs), 'server.ts não pode conter API key hardcoded');
 
 console.log('✅ Todos os guardas de regressão de câmera, áudio, plano pago, segurança e biblioteca passaram.');
