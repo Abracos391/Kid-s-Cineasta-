@@ -13,6 +13,7 @@ import {
   drawStoryEffectsBackLayer,
   drawStoryEffectsAtmosphereLayer,
 } from './storyEffectsEngine';
+import { NarrativeEvent, ForegroundGrounding } from './narrativeDirector';
 
 export { processAvatarCutout };
 export type { AvatarCutoutSprite };
@@ -817,6 +818,89 @@ const drawActiveCastOverlay = (
 };
 
 /**
+ * Subtle zero-cost foreground grounding layer drawn AFTER characters' feet and strictly BEFORE subtitles.
+ * Hugs ONLY the outer bottom flanks so faces, knees, and central subtitle text stay completely unobstructed.
+ */
+const drawForegroundGroundingLayer = (
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  groundY: number,
+  mode: ForegroundGrounding,
+  elapsedSec: number,
+  isPortrait: boolean
+) => {
+  if (!mode || mode === 'none') return;
+
+  ctx.save();
+  if (mode === 'foliage') {
+    const clusters = [
+      { baseX: 0.02, dir: 1, hFactor: isPortrait ? 0.065 : 0.105, shade: '#0B2E22', blades: 5 },
+      { baseX: 0.10, dir: 1, hFactor: isPortrait ? 0.052 : 0.082, shade: '#144532', blades: 4 },
+      { baseX: 0.18, dir: 1, hFactor: isPortrait ? 0.040 : 0.062, shade: '#1B5E3F', blades: 3 },
+      { baseX: 0.82, dir: -1, hFactor: isPortrait ? 0.040 : 0.062, shade: '#1B5E3F', blades: 3 },
+      { baseX: 0.90, dir: -1, hFactor: isPortrait ? 0.052 : 0.082, shade: '#144532', blades: 4 },
+      { baseX: 0.98, dir: -1, hFactor: isPortrait ? 0.065 : 0.105, shade: '#0B2E22', blades: 5 },
+    ];
+    const baseY = Math.min(height, groundY + Math.round(height * 0.032));
+    clusters.forEach((cl, cIdx) => {
+      const cx = width * cl.baseX;
+      ctx.fillStyle = cl.shade;
+      ctx.globalAlpha = cIdx === 0 || cIdx === 5 ? 0.72 : 0.56;
+      for (let b = 0; b < cl.blades; b++) {
+        const bladeSpread = (b - (cl.blades - 1) / 2) * (width * 0.015);
+        const bladeH = height * cl.hFactor * (0.72 + ((b * 37) % 10) * 0.032);
+        const bladeW = Math.max(8, width * 0.014);
+        const sway = Math.sin(elapsedSec * 1.35 + cIdx * 0.9 + b * 0.7) * Math.max(2, width * 0.004);
+        const lean = cl.dir * bladeW * 0.9 + sway;
+
+        ctx.beginPath();
+        ctx.moveTo(cx + bladeSpread - bladeW * 0.65, baseY + 12);
+        ctx.quadraticCurveTo(
+          cx + bladeSpread + lean * 0.45,
+          baseY - bladeH * 0.55,
+          cx + bladeSpread + lean,
+          baseY - bladeH
+        );
+        ctx.quadraticCurveTo(
+          cx + bladeSpread + bladeW * 0.7 + lean * 0.35,
+          baseY - bladeH * 0.48,
+          cx + bladeSpread + bladeW * 0.65,
+          baseY + 12
+        );
+        ctx.closePath();
+        ctx.fill();
+      }
+    });
+  } else if (mode === 'water_mist') {
+    const flankXs = [0.06, 0.14, 0.21, 0.79, 0.86, 0.94];
+    flankXs.forEach((fx, idx) => {
+      const driftX = Math.sin(elapsedSec * 0.9 + idx * 1.3) * (width * 0.012);
+      const px = width * fx + driftX;
+      const py = groundY + (idx % 2 === 0 ? 4 : -6);
+      const rx = width * (isPortrait ? 0.095 : 0.075);
+      const ry = Math.max(10, height * 0.022);
+      const grad = ctx.createRadialGradient(px, py, 2, px, py, rx);
+      grad.addColorStop(0, 'rgba(224, 242, 254, 0.28)');
+      grad.addColorStop(0.6, 'rgba(186, 230, 253, 0.12)');
+      grad.addColorStop(1, 'rgba(186, 230, 253, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.ellipse(px, py, rx, ry, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Subtle translucent ripple arc hugging outer edge
+      ctx.strokeStyle = 'rgba(240, 249, 255, 0.26)';
+      ctx.lineWidth = Math.max(1.2, height * 0.0022);
+      ctx.beginPath();
+      ctx.ellipse(px, py + ry * 0.42, rx * 0.62, ry * 0.26, 0, Math.PI * 0.12, Math.PI * 0.88);
+      ctx.stroke();
+    });
+  }
+  ctx.restore();
+};
+
+/**
  * Main Frame Rendering Function for Cineasta Motion Engine
  */
 export const renderMotionSceneFrame = ({
@@ -842,6 +926,7 @@ export const renderMotionSceneFrame = ({
   paradeEnabled = false,
   paradeTurnPlan,
   effectCues,
+  narrativeEvent,
 }: {
   ctx: CanvasRenderingContext2D;
   canvas: HTMLCanvasElement;
@@ -865,6 +950,7 @@ export const renderMotionSceneFrame = ({
   paradeEnabled?: boolean;
   paradeTurnPlan?: ParadeTurnPlan;
   effectCues?: StoryEffectCue[];
+  narrativeEvent?: NarrativeEvent;
 }) => {
   const width = canvas.width;
   const height = canvas.height;
@@ -878,41 +964,50 @@ export const renderMotionSceneFrame = ({
 
   ctx.clearRect(0, 0, width, height);
 
-  // 1. Ken Burns Calculations (Direction varies smoothly based on sceneIndex)
-  const dir = sceneIndex % 4;
-  let zoomStart = 1.0;
-  let zoomEnd = preset === 'aventura' ? 1.18 : preset === 'divertido' ? 1.14 : 1.10;
-
-  if (dir === 1 || dir === 3) {
-    const temp = zoomStart;
-    zoomStart = zoomEnd;
-    zoomEnd = temp;
-  }
-
-  const currentScale = zoomStart + (zoomEnd - zoomStart) * progress;
-
-  // Pan offsets
+  // 1. Intentional Camera Framing (reuses single background image; 0 extra calls!)
+  let currentScale: number;
   let panX = 0;
   let panY = 0;
-  const maxPan = width * 0.04;
-
-  if (dir === 0) {
-    panX = (progress - 0.5) * -maxPan;
-  } else if (dir === 1) {
-    panX = (progress - 0.5) * maxPan;
-  } else if (dir === 2) {
-    panY = (progress - 0.5) * -(maxPan * 0.6);
-  } else {
-    panX = Math.sin(progress * Math.PI) * (maxPan * 0.5);
-  }
-
-  // 2. Parallax Depth & Breathing Pulse (Premium Mode)
   let breathingScale = 1.0;
   let tiltOffset = 0;
 
-  if (isPremium) {
-    breathingScale = 1.0 + Math.sin((elapsedMs / 1000) * Math.PI) * 0.015;
-    tiltOffset = Math.sin((elapsedMs / 1500) * Math.PI) * 8;
+  if (narrativeEvent) {
+    // Calm, shot-driven framing tied directly to the narrative beat (no frantic wobble!)
+    const z0 = narrativeEvent.cameraZoomStart;
+    const z1 = narrativeEvent.cameraZoomEnd;
+    currentScale = z0 + (z1 - z0) * subtitleProgress;
+
+    const maxFocusPanX = width * Math.min(0.035, (currentScale - 1.0) * 0.42);
+    const maxFocusPanY = height * Math.min(0.025, (currentScale - 1.0) * 0.35);
+    panX = (0.5 - narrativeEvent.cameraFocusX) * 2 * maxFocusPanX;
+    panY = (0.5 - narrativeEvent.cameraFocusY) * 2 * maxFocusPanY;
+    breathingScale = narrativeEvent.calmCamera ? 1.0 : 1.0 + Math.sin(elapsedSec * Math.PI) * 0.008;
+    tiltOffset = 0;
+  } else {
+    const dir = sceneIndex % 4;
+    let zoomStart = 1.0;
+    let zoomEnd = preset === 'aventura' ? 1.18 : preset === 'divertido' ? 1.14 : 1.10;
+    if (dir === 1 || dir === 3) {
+      const temp = zoomStart;
+      zoomStart = zoomEnd;
+      zoomEnd = temp;
+    }
+    currentScale = zoomStart + (zoomEnd - zoomStart) * progress;
+
+    const maxPan = width * 0.04;
+    if (dir === 0) {
+      panX = (progress - 0.5) * -maxPan;
+    } else if (dir === 1) {
+      panX = (progress - 0.5) * maxPan;
+    } else if (dir === 2) {
+      panY = (progress - 0.5) * -(maxPan * 0.6);
+    } else {
+      panX = Math.sin(progress * Math.PI) * (maxPan * 0.5);
+    }
+    if (isPremium) {
+      breathingScale = 1.0 + Math.sin((elapsedMs / 1000) * Math.PI) * 0.015;
+      tiltOffset = Math.sin((elapsedMs / 1500) * Math.PI) * 8;
+    }
   }
 
   // Aspect ratio fitting
@@ -932,10 +1027,31 @@ export const renderMotionSceneFrame = ({
   const drawX = (width - finalDrawWidth) / 2 + panX + (isPremium ? tiltOffset : 0);
   const drawY = (height - finalDrawHeight) / 2 + panY;
 
-  // Draw background image
+  // Draw background image with optional zero-cost depth-of-field blur & dim on focus shots
+  const blurPx = narrativeEvent?.backgroundBlurPx || 0;
+  const dimAlpha = narrativeEvent?.backgroundDimAlpha || 0;
+
   ctx.save();
-  ctx.drawImage(img, drawX, drawY, finalDrawWidth, finalDrawHeight);
+  if (blurPx > 0 && 'filter' in ctx) {
+    try {
+      const pad = Math.ceil(blurPx * 2.5);
+      ctx.filter = `blur(${blurPx}px)`;
+      ctx.drawImage(img, drawX - pad, drawY - pad, finalDrawWidth + pad * 2, finalDrawHeight + pad * 2);
+    } catch {
+      ctx.filter = 'none';
+      ctx.drawImage(img, drawX, drawY, finalDrawWidth, finalDrawHeight);
+    }
+  } else {
+    ctx.drawImage(img, drawX, drawY, finalDrawWidth, finalDrawHeight);
+  }
   ctx.restore();
+
+  if (dimAlpha > 0) {
+    ctx.save();
+    ctx.fillStyle = `rgba(10, 14, 26, ${Math.min(0.45, dimAlpha).toFixed(3)})`;
+    ctx.fillRect(0, 0, width, height);
+    ctx.restore();
+  }
 
   // 3. Draw Living Scene Layered Actors (walking / flying profile actors)
   if (livingLayers && livingLayers.length > 0) {
@@ -1019,8 +1135,10 @@ export const renderMotionSceneFrame = ({
       turnPlan: paradeTurnPlan,
       avatarImg: paradeAvatarImg,
       avatarCutout: paradeAvatarCutout,
+      castAvatars,
       speakerName: activeSpeaker?.speakerName || paradeTurnPlan.speakerName,
       emotion: activeSpeaker?.emotion,
+      narrativeEvent,
     });
   } else if (activeSpeaker && castAvatars && castAvatars.length > 0 && (!livingLayers || livingLayers.length === 0)) {
     // Classic static active-speaker highlight when parade is disabled
@@ -1053,6 +1171,24 @@ export const renderMotionSceneFrame = ({
       ctx.drawImage(avImg, avX, avY, avSize, avSize);
       ctx.restore();
     });
+  }
+
+  // 7B. Subtle foreground grounding layer strictly on lower outer edges (after feet, before subtitles!)
+  if (narrativeEvent && narrativeEvent.foregroundGrounding !== 'none') {
+    const maxSafeGroundY =
+      subtitleStyle === 'clean'
+        ? Math.round(height * 0.88)
+        : Math.round(height * (isPortrait ? 0.73 : 0.80));
+    const fgGroundY = Math.min(maxSafeGroundY, Math.round(height * narrativeEvent.groundYRatio));
+    drawForegroundGroundingLayer(
+      ctx,
+      width,
+      height,
+      fgGroundY,
+      narrativeEvent.foregroundGrounding,
+      elapsedSec,
+      isPortrait
+    );
   }
 
   // If mode is 'clean', skip subtitles (keeping visual scene & parade clean)

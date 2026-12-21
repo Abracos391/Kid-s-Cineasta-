@@ -43,6 +43,10 @@ import {
   resolveTurnEffectCues,
 } from '../services/storyEffectsLibrary';
 import { scheduleEffectSfx } from '../services/storyEffectsAudio';
+import {
+  buildStoryNarrativePlan,
+  auditStoryDirection,
+} from '../services/narrativeDirector';
 
 interface VoiceFailureItem {
   sceneIndex: number;
@@ -813,10 +817,12 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
         : undefined;
 
     const liveParadePlans = buildStoryParadePlans(liveChapters, latestStoryRef.current.theme || '');
+    const liveNarrativePlan = buildStoryNarrativePlan(liveChapters, latestStoryRef.current.theme || '', aspectRatio);
     const liveParadeKey = usingTurns
       ? `${currentChapterIndex}:${safeTurnIdx}`
       : `${currentChapterIndex}:legacy`;
     const liveParadePlan = liveParadePlans.get(liveParadeKey);
+    const liveNarrativeEvent = liveNarrativePlan.get(liveParadeKey);
 
     const liveEffectCues = resolveTurnEffectCues(currentTurn || activeText, effectsEnabled);
     const liveSfxTimers: number[] = [];
@@ -874,6 +880,7 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
           paradeEnabled,
           paradeTurnPlan: liveParadePlan,
           effectCues: liveEffectCues,
+          narrativeEvent: liveNarrativeEvent,
         });
       }
 
@@ -1158,11 +1165,14 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
 
       const exportParticles = new MotionParticleSystem(motionPreset, canvas.width, canvas.height);
       const exportParadePlans = buildStoryParadePlans(exportChapters, prep.story.theme || '');
+      const exportNarrativePlan = buildStoryNarrativePlan(exportChapters, prep.story.theme || '', aspectRatio);
 
       // Draw very first frame before starting recorder so frame 0 is never black
       const firstChap = exportChapters[0];
       const firstTurn = firstChap.dialogueTurns?.[0];
-      const firstParadePlan = exportParadePlans.get(firstTurn ? '0:0' : '0:legacy');
+      const firstKey = firstTurn ? '0:0' : '0:legacy';
+      const firstParadePlan = exportParadePlans.get(firstKey);
+      const firstNarrativeEvent = exportNarrativePlan.get(firstKey);
       const firstCast =
         firstTurn && preloadedCastAvatars.current.length > 0
           ? firstChap.presentAvatarIds && firstChap.presentAvatarIds.length > 0
@@ -1198,6 +1208,7 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
         subtitleStyle,
         paradeEnabled,
         paradeTurnPlan: firstParadePlan,
+        narrativeEvent: firstNarrativeEvent,
       });
 
       setRecordStatus('recording');
@@ -1252,6 +1263,7 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
           subtitleStyle,
           paradeEnabled,
           paradeTurnPlan: firstParadePlan,
+          narrativeEvent: firstNarrativeEvent,
         });
       });
 
@@ -1341,6 +1353,7 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
             };
 
             const turnParadePlan = exportParadePlans.get(`${i}:${tIdx}`);
+            const turnNarrativeEvent = exportNarrativePlan.get(`${i}:${tIdx}`);
             const turnEffectCues = resolveTurnEffectCues(turn, effectsEnabled);
             setRecordStatusText(`Gravando Cena ${i + 1}/${exportChapters.length} — ${turn.speakerName}...`);
 
@@ -1376,6 +1389,7 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
                   paradeEnabled,
                   paradeTurnPlan: turnParadePlan,
                   effectCues: turnEffectCues,
+                  narrativeEvent: turnNarrativeEvent,
                 });
               },
               (turnStartCtxTime, totalSec) => {
@@ -1397,6 +1411,7 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
           const audioBuffer = decodedChapterBuffers.get(i);
           const fallbackSec = Math.max(5.0, chap.text.split(' ').length * 0.32);
           const legacyParadePlan = exportParadePlans.get(`${i}:legacy`);
+          const legacyNarrativeEvent = exportNarrativePlan.get(`${i}:legacy`);
           const legacyEffectCues = resolveTurnEffectCues(chap.text, effectsEnabled);
           setRecordStatusText(`Gravando Cena ${i + 1}/${exportChapters.length}...`);
 
@@ -1425,6 +1440,7 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
                 paradeEnabled,
                 paradeTurnPlan: legacyParadePlan,
                 effectCues: legacyEffectCues,
+                narrativeEvent: legacyNarrativeEvent,
               });
             },
             (turnStartCtxTime, totalSec) => {
@@ -1448,9 +1464,10 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
       const lastImg = sceneImages[sceneImages.length - 1];
       const lastTurnIdx = lastChap.dialogueTurns ? lastChap.dialogueTurns.length - 1 : -1;
       const lastTurn = lastTurnIdx >= 0 ? lastChap.dialogueTurns![lastTurnIdx] : undefined;
-      const lastParadePlan = exportParadePlans.get(
-        lastTurnIdx >= 0 ? `${exportChapters.length - 1}:${lastTurnIdx}` : `${exportChapters.length - 1}:legacy`
-      );
+      const lastKey =
+        lastTurnIdx >= 0 ? `${exportChapters.length - 1}:${lastTurnIdx}` : `${exportChapters.length - 1}:legacy`;
+      const lastParadePlan = exportParadePlans.get(lastKey);
+      const lastNarrativeEvent = exportNarrativePlan.get(lastKey);
       await waitFrames(0.45, () => {
         renderMotionSceneFrame({
           ctx,
@@ -1481,6 +1498,7 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
           subtitleStyle,
           paradeEnabled,
           paradeTurnPlan: lastParadePlan,
+          narrativeEvent: lastNarrativeEvent,
         });
       });
 
@@ -1729,11 +1747,28 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="text-left">
                   <h4 className="font-heading text-base text-cartoon-yellow flex items-center gap-2">
-                    🎪 Desfile Surpresa dos Personagens
+                    🎬 Direção de Cena dos Personagens
                   </h4>
                   <p className="text-[11px] text-gray-300 mt-0.5 leading-snug">
-                    Cada personagem atravessa o rodapé com microfone em veículos surpresa (skate, nave, foguete, tartaruga, balão, tapete voador e mais) sincronizados à própria fala!
+                    Personagens entram proporcionais ao quadro, param para falar/pensar com sombra de contato e só atravessam obstáculos ou usam veículos quando a fala justifica (sem microfones ou foguetes fora de contexto).
                   </p>
+                  {(() => {
+                    const auditPlan = buildStoryNarrativePlan(chapters, story.theme || '', aspectRatio);
+                    const audit = auditStoryDirection(auditPlan, chapters, story.theme || '', story.characters || []);
+                    return (
+                      <div className="mt-2 text-[10px] font-sans rounded-lg px-2.5 py-1.5 bg-gray-900/70 border border-gray-700 text-gray-200">
+                        {audit.ok && audit.issues.length === 0 ? (
+                          <span className="text-cartoon-green font-bold">
+                            ✓ Revisão pré-exportação OK ({audit.summary.totalEvents} eventos, {audit.summary.vehicleEvents} veículo(s), {audit.summary.guardedQuestions} pausa(s) de pergunta)
+                          </span>
+                        ) : (
+                          <span className="text-cartoon-yellow font-bold">
+                            ⚠ {audit.issues.length} alerta(s) de direção: {audit.issues[0]?.message}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
                 <div className="flex gap-2 shrink-0">
                   <button

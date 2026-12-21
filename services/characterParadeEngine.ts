@@ -21,6 +21,7 @@ import {
   preloadParadeVehicleSprite,
   ParadeLibraryItem,
 } from './paradeLibrary';
+import { NarrativeEvent, isVehicleAllowedInStoryWorld } from './narrativeDirector';
 
 export type ParadeVehicleId = string; // Extensible: any ID from /public/assets/parade/library.json + 'livro_magico'
 
@@ -48,6 +49,13 @@ export interface ParadeTurnPlan {
   trailStyle: 'sparkles' | 'smoke' | 'hearts' | 'rainbow' | 'tech' | 'flame';
 }
 
+export interface ParadeCastAvatar {
+  id: string;
+  name: string;
+  img?: HTMLImageElement | HTMLCanvasElement;
+  cutout?: AvatarCutoutSprite;
+}
+
 export interface ParadeRenderContext {
   ctx: CanvasRenderingContext2D;
   width: number;
@@ -59,8 +67,10 @@ export interface ParadeRenderContext {
   turnPlan: ParadeTurnPlan;
   avatarImg?: HTMLImageElement | HTMLCanvasElement;
   avatarCutout?: AvatarCutoutSprite;
+  castAvatars?: ParadeCastAvatar[];
   speakerName: string;
   emotion?: string;
+  narrativeEvent?: NarrativeEvent;
 }
 
 /**
@@ -622,7 +632,12 @@ export const buildStoryParadePlans = (
 
         if (has3DLibrary) {
           const activeCats = getActiveCategories(storyTheme, turn.speakerName, turn.emotion || '');
-          const candidatePool = libraryPool.filter((i) => !i.categories.includes('narrador'));
+          const worldFiltered = libraryPool.filter(
+            (i) =>
+              !i.categories.includes('narrador') &&
+              isVehicleAllowedInStoryWorld(i.id, storyTheme, `${chapters[cIdx]?.text || ''} ${turn.text || ''}`)
+          );
+          const candidatePool = worldFiltered.length > 0 ? worldFiltered : libraryPool.filter((i) => !i.categories.includes('narrador'));
           const effectivePool = candidatePool.length > 0 ? candidatePool : libraryPool;
 
           for (const item of effectivePool) {
@@ -639,13 +654,17 @@ export const buildStoryParadePlans = (
           vehicle = weighted[seed % weighted.length] || effectivePool[seed % effectivePool.length].id;
         } else {
           const contextWeights = getContextWeights(storyTheme, turn.speakerName, turn.emotion || '');
-          for (const v of CHARACTER_VEHICLE_POOL) {
+          const allowedLegacyPool = CHARACTER_VEHICLE_POOL.filter((v) =>
+            isVehicleAllowedInStoryWorld(v, storyTheme, `${chapters[cIdx]?.text || ''} ${turn.text || ''}`)
+          );
+          const safeLegacyPool = allowedLegacyPool.length > 0 ? allowedLegacyPool : ['bicicleta', 'tartaruga', 'balao'];
+          for (const v of safeLegacyPool) {
             if (v === lastVehicle) continue;
             const baseWeight = last6.has(v) ? 1 : 3;
             const bonus = contextWeights[v] || 0;
             for (let k = 0; k < baseWeight + bonus; k++) weighted.push(v);
           }
-          vehicle = weighted[seed % weighted.length] || CHARACTER_VEHICLE_POOL[seed % CHARACTER_VEHICLE_POOL.length];
+          vehicle = weighted[seed % weighted.length] || safeLegacyPool[seed % safeLegacyPool.length];
         }
 
         const lastDir = recentDirections[recentDirections.length - 1];
@@ -1658,7 +1677,13 @@ const drawParadeFullBodyCharacter = (
   metrics: ParadeMetrics,
   facingSign: 1 | -1,
   elapsedSec: number,
-  cutout: AvatarCutoutSprite
+  cutout: AvatarCutoutSprite,
+  options?: {
+    alpha?: number;
+    isListener?: boolean;
+    shadowColor?: string;
+    shadowBlur?: number;
+  }
 ): { drawW: number; drawH: number } => {
   let drawH = metrics.charHeight;
   let drawW = drawH * cutout.aspectRatio;
@@ -1668,11 +1693,19 @@ const drawParadeFullBodyCharacter = (
     drawH = drawH * k;
   }
 
-  // Subtle natural energy sway while speaking (no lip-sync distortion!)
-  const tilt = facingSign * 0.03 + Math.sin(elapsedSec * 6.2) * 0.028;
-  const squashY = 1.0 + Math.sin(elapsedSec * 7.2) * 0.018;
+  const isListener = Boolean(options?.isListener);
+  // Calm subtle breathing for listeners; natural energy sway for active speaker (no lip-sync distortion!)
+  const tilt = isListener
+    ? Math.sin(elapsedSec * 1.1) * 0.008
+    : facingSign * 0.03 + Math.sin(elapsedSec * 6.2) * 0.028;
+  const squashY = isListener
+    ? 1.0 + Math.sin(elapsedSec * 1.6) * 0.008
+    : 1.0 + Math.sin(elapsedSec * 7.2) * 0.018;
 
   ctx.save();
+  if (typeof options?.alpha === 'number') {
+    ctx.globalAlpha = options.alpha;
+  }
   ctx.translate(centerX, footY);
   ctx.rotate(tilt);
   ctx.scale(1.0 / Math.sqrt(squashY), squashY);
@@ -1682,10 +1715,10 @@ const drawParadeFullBodyCharacter = (
     const drawX = -drawW * cutout.footCenterRatio;
     const drawY = -drawH;
 
-    // Subtle dark drop shadow + soft rim glow so cutout pops cleanly off dark/busy scenes
-    ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
-    ctx.shadowBlur = Math.max(8, drawH * 0.07);
-    ctx.shadowOffsetY = 4;
+    // Subtle dark drop shadow (or cool recessed dim shadow for listeners) so cutout sits cleanly in scene
+    ctx.shadowColor = options?.shadowColor || 'rgba(0, 0, 0, 0.55)';
+    ctx.shadowBlur = options?.shadowBlur ?? Math.max(8, drawH * 0.07);
+    ctx.shadowOffsetY = isListener ? 2 : 4;
 
     ctx.drawImage(cutout.canvas, drawX, drawY, drawW, drawH);
   } else {
@@ -1697,11 +1730,11 @@ const drawParadeFullBodyCharacter = (
     const radius = cardW * 0.16;
 
     ctx.save();
-    ctx.shadowColor = 'rgba(0, 0, 0, 0.52)';
-    ctx.shadowBlur = 12;
-    ctx.shadowOffsetY = 4;
+    ctx.shadowColor = options?.shadowColor || 'rgba(0, 0, 0, 0.52)';
+    ctx.shadowBlur = options?.shadowBlur ?? 12;
+    ctx.shadowOffsetY = isListener ? 2 : 4;
     drawRoundedRect(ctx, cardX - 3, cardY - 3, cardW + 6, cardH + 6, radius + 3);
-    ctx.fillStyle = '#FFD700';
+    ctx.fillStyle = isListener ? '#64748B' : '#FFD700';
     ctx.fill();
     ctx.shadowBlur = 0;
 
@@ -1740,10 +1773,97 @@ const drawParadeFullBodyCharacter = (
   return { drawW, drawH };
 };
 
+const easeOutCubic = (t: number): number => 1 - Math.pow(1 - Math.max(0, Math.min(1, t)), 3);
+
 /**
- * Main entry point called by renderMotionSceneFrame to draw the Surprise Character Parade layer.
+ * Draws luminous stepping bubbles directly beneath the character while crossing a river
+ * AFTER the decision turn authorizes the crossing.
  */
-export const drawCharacterParadeLayer = ({
+const drawSteppingBubble = (
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  radius: number,
+  elapsedSec: number,
+  phaseOffset: number = 0
+) => {
+  const pulse = 1 + Math.sin(elapsedSec * 4.5 + phaseOffset) * 0.04;
+  const r = radius * pulse;
+
+  ctx.save();
+  ctx.translate(x, y);
+
+  // Soft water ripple halo
+  ctx.strokeStyle = 'rgba(186, 230, 253, 0.45)';
+  ctx.lineWidth = Math.max(1.5, r * 0.06);
+  ctx.beginPath();
+  ctx.ellipse(0, r * 0.85, r * 1.15, r * 0.25, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Translucent iridescent bubble body
+  const grad = ctx.createRadialGradient(-r * 0.3, -r * 0.35, r * 0.08, 0, 0, r);
+  grad.addColorStop(0, 'rgba(255, 255, 255, 0.90)');
+  grad.addColorStop(0.35, 'rgba(186, 230, 253, 0.55)');
+  grad.addColorStop(0.75, 'rgba(56, 189, 248, 0.35)');
+  grad.addColorStop(1, 'rgba(14, 165, 233, 0.65)');
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(0, 0, r, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.82)';
+  ctx.lineWidth = Math.max(1.5, r * 0.06);
+  ctx.stroke();
+
+  // Crisp glossy highlight
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+  ctx.beginPath();
+  ctx.ellipse(-r * 0.36, -r * 0.38, r * 0.22, r * 0.12, -0.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+};
+
+/**
+ * Draws a subtle floating thinking cue (?) beside the speaker during obstacle/river questions.
+ */
+const drawSubtleQuestionCue = (
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  size: number,
+  elapsedSec: number
+) => {
+  const floatY = Math.sin(elapsedSec * 3.8) * (size * 0.14);
+  ctx.save();
+  ctx.translate(x, y + floatY);
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+  ctx.strokeStyle = 'rgba(15, 23, 42, 0.85)';
+  ctx.lineWidth = Math.max(2, size * 0.08);
+  ctx.beginPath();
+  ctx.arc(0, 0, size * 0.58, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#0F172A';
+  ctx.font = `900 ${Math.round(size * 0.78)}px "Fredoka", "Nunito", sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('?', 0, size * 0.04);
+  ctx.restore();
+};
+
+/**
+ * Event-driven, grounded narrative stage renderer (R$ 0,00, deterministic, zero extra API calls).
+ * Replaces tiny bottom-parade scrolling with intentional acting:
+ *  - Proportional phone-legible scale (25%–40% of frame height on medium/closeup shots)
+ *  - Enter -> Stop -> Speak / Think / Cross-on-Decision timing
+ *  - Narrator offscreen by default (no distracting flying book unless justified)
+ *  - Microphones hidden by default (only visible on interview/podcast/show turns)
+ *  - Vehicles rendered ONLY when justified by the script & coherent with the story world
+ *  - Subtle contact shadows grounding characters onto bank, ground, bubble, or vehicle
+ */
+const drawNarrativeStageLayer = ({
   ctx,
   width,
   height,
@@ -1754,7 +1874,295 @@ export const drawCharacterParadeLayer = ({
   turnPlan,
   avatarImg,
   avatarCutout,
-}: ParadeRenderContext): void => {
+  castAvatars,
+  narrativeEvent,
+}: ParadeRenderContext & { narrativeEvent: NarrativeEvent }): void => {
+  const elapsedSec = elapsedMs / 1000;
+  const ev = narrativeEvent;
+  const baseMetrics = getParadeMetrics(width, height, isPortrait, subtitleStyle);
+
+  // Offscreen narrator — keeps the scene calm and focused without a distracting flying book!
+  if (ev.speakerType === 'narrator' && !ev.showNarratorBook) {
+    return;
+  }
+
+  // Compute safe ground line honoring calibrated 16:9 (0.80) and 9:16 (0.72) grounding
+  const maxSafeGroundY =
+    subtitleStyle === 'clean'
+      ? Math.round(height * 0.88)
+      : Math.round(height * (isPortrait ? 0.73 : 0.80));
+  const groundY = Math.min(maxSafeGroundY, Math.round(height * ev.groundYRatio));
+
+  // Head-top safety clamp so closeups never clip above y = 0.04 * height
+  const maxHeadSafeH = Math.max(80, groundY - Math.round(height * 0.04));
+  const charHeight = Math.min(Math.round(height * ev.scaleRatio), maxHeadSafeH);
+  const stageMetrics: ParadeMetrics = {
+    ...baseMetrics,
+    charHeight,
+    maxCharWidth: Math.round(
+      width * (ev.shotType === 'closeup' ? (isPortrait ? 0.48 : 0.38) : isPortrait ? 0.44 : 0.32)
+    ),
+    groundY,
+  };
+  const u = Math.max(0.75, charHeight / 170);
+
+  // Compute intentional position & bobbing per narrative action
+  let centerX = width * ev.targetAnchorX;
+  let hopOffsetY = 0;
+  let facingSign: 1 | -1 = ev.direction === 'ltr' ? 1 : -1;
+
+  if (ev.action === 'enter_and_stop') {
+    const enterP = easeOutCubic(Math.min(1, turnProgress / 0.28));
+    const startX = width * ev.startAnchorX;
+    const targetX = width * ev.targetAnchorX;
+    centerX = startX + (targetX - startX) * enterP;
+    if (enterP < 0.98) {
+      hopOffsetY = Math.abs(Math.sin(elapsedSec * 9.5)) * (charHeight * 0.032);
+    }
+  } else if (ev.action === 'cross_water' && ev.allowedToCross) {
+    // Crossing waits briefly (10%) for the decision cue, then smoothly crosses to right bank
+    const crossP = Math.max(0, Math.min(1, (turnProgress - 0.10) / 0.78));
+    const eased = easeOutCubic(crossP);
+    const startX = width * ev.startAnchorX;
+    const targetX = width * ev.targetAnchorX;
+    centerX = startX + (targetX - startX) * eased;
+    facingSign = targetX >= startX ? 1 : -1;
+    // Gentle arc hop (stepping bubble-to-bubble feel!)
+    const hops = ev.bridgeEffectHint === 'bubbles' ? 3 : 2;
+    hopOffsetY = Math.abs(Math.sin(crossP * Math.PI * hops)) * (charHeight * 0.075) + (ev.bridgeEffectHint === 'bubbles' ? charHeight * 0.07 : 0);
+  } else if (ev.action === 'ride_vehicle' && ev.useVehicle) {
+    const rideP = easeOutCubic(Math.min(1, turnProgress / 0.85));
+    const startX = width * ev.startAnchorX;
+    const targetX = width * ev.targetAnchorX;
+    centerX = startX + (targetX - startX) * rideP;
+    facingSign = targetX >= startX ? 1 : -1;
+  } else if (ev.action === 'celebrate') {
+    hopOffsetY = Math.abs(Math.sin(elapsedSec * 6.0)) * (charHeight * 0.048);
+  } else if (ev.action === 'think_pause' || ev.action === 'stand_talk') {
+    // Grounded steady presence (subtle breath only — no relentless scrolling!)
+    hopOffsetY = 0;
+  }
+
+  // Narrator book ONLY when explicitly justified by script ("livro mágico", etc.)
+  if (ev.speakerType === 'narrator' && ev.showNarratorBook) {
+    const libItem = getParadeLibraryItem('livro_magico_aberto');
+    const libSprite = libItem ? getCachedVehicleSprite(libItem.id) : null;
+    if (libItem && !libSprite) void preloadParadeVehicleSprite(libItem.id);
+    const floatY = Math.sin(elapsedSec * 3.0) * (6 * u);
+    const drawY = groundY - floatY;
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.25)';
+    ctx.beginPath();
+    ctx.ellipse(width * 0.5, groundY + 4 * u, 52 * u, 7 * u, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.translate(width * 0.5, drawY);
+    ctx.scale(u, u);
+    if (libItem && libSprite) {
+      const w = libItem.footprintRatio * 96;
+      const h = w / libSprite.aspectRatio;
+      ctx.drawImage(libSprite.canvas, -w / 2, -h, w, h);
+    } else {
+      drawParadeVehicle(ctx, 'livro_magico', elapsedSec);
+    }
+    ctx.restore();
+    return;
+  }
+
+  const cutout = avatarCutout || (avatarImg ? processAvatarCutout(avatarImg) : undefined);
+  if (!cutout) return;
+
+  // PASS 1 — Simultaneous listening character(s) on the opposite side (recessed & calm)
+  let drewAnyListener = false;
+  if (ev.listeners && ev.listeners.length > 0 && castAvatars && castAvatars.length > 0) {
+    for (const listener of ev.listeners) {
+      const targetName = listener.speakerName.trim().toLowerCase();
+      const matched =
+        castAvatars.find((c) => c.id === listener.avatarId) ||
+        castAvatars.find((c) => c.name.trim().toLowerCase() === targetName);
+      if (!matched) continue;
+
+      const listenerCutout = matched.cutout || (matched.img ? processAvatarCutout(matched.img) : undefined);
+      if (!listenerCutout) continue;
+
+      const listenerCharH = Math.min(Math.round(height * listener.scaleRatio), maxHeadSafeH);
+      const listenerX = width * listener.anchorX;
+      const listenerShadowHalfW = Math.round(listenerCharH * 0.20);
+
+      // Grounded contact shadow beneath listener
+      ctx.save();
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.28)';
+      ctx.beginPath();
+      ctx.ellipse(
+        listenerX,
+        groundY + 3,
+        listenerShadowHalfW,
+        Math.max(4, Math.round(listenerCharH * 0.028)),
+        0,
+        0,
+        Math.PI * 2
+      );
+      ctx.fill();
+      ctx.restore();
+
+      const listenerMetrics: ParadeMetrics = {
+        ...baseMetrics,
+        charHeight: listenerCharH,
+        maxCharWidth: Math.round(width * (isPortrait ? 0.40 : 0.28)),
+        groundY,
+      };
+      drawParadeFullBodyCharacter(
+        ctx,
+        listenerX,
+        groundY,
+        listenerMetrics,
+        listener.facingSign,
+        elapsedSec * 0.35,
+        listenerCutout,
+        {
+          alpha: 0.80,
+          isListener: true,
+          shadowColor: 'rgba(15, 23, 42, 0.35)',
+          shadowBlur: Math.max(5, listenerCharH * 0.045),
+        }
+      );
+      drewAnyListener = true;
+    }
+  }
+
+  // PASS 2 — Active speaker contact shadow anchored strictly at the supporting surface
+  const shadowScale = Math.max(0.55, ev.contactShadowScale - hopOffsetY / Math.max(1, charHeight * 0.28));
+  const shadowHalfW = Math.round(charHeight * 0.22 * shadowScale);
+  ctx.save();
+  ctx.fillStyle = `rgba(0, 0, 0, ${(ev.contactShadowAlpha * shadowScale).toFixed(3)})`;
+  ctx.beginPath();
+  ctx.ellipse(centerX, groundY + 3, shadowHalfW, Math.max(4, Math.round(charHeight * 0.032 * shadowScale)), 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  // Optional justified stepping-bubble prop for river crossing AFTER decision
+  let footY = groundY - hopOffsetY;
+  let actualCharW = charHeight * 0.68;
+  let actualCharH = charHeight;
+  let mountFrontX = 34;
+  let mountStandY = -20;
+
+  if (ev.action === 'cross_water' && ev.allowedToCross && ev.bridgeEffectHint === 'bubbles') {
+    const bubbleRadius = Math.max(18, Math.round(charHeight * 0.145));
+    // Trailing stepping bubble on the water behind
+    if (turnProgress > 0.22) {
+      drawSteppingBubble(ctx, centerX - facingSign * bubbleRadius * 2.1, groundY - bubbleRadius * 0.35, bubbleRadius * 0.72, elapsedSec, 1.4);
+    }
+    // Main bubble carrying the character across the river
+    drawSteppingBubble(ctx, centerX, footY + bubbleRadius * 0.45, bubbleRadius, elapsedSec, 0);
+    footY -= bubbleRadius * 0.3;
+  } else if (ev.useVehicle && ev.vehicleId) {
+    // Only script-justified, universe-compatible 3D vehicle sprite
+    const libItem = getParadeLibraryItem(ev.vehicleId);
+    const libSprite = libItem ? getCachedVehicleSprite(libItem.id) : null;
+    if (libItem && !libSprite) void preloadParadeVehicleSprite(libItem.id);
+
+    ctx.save();
+    ctx.translate(centerX, groundY - hopOffsetY);
+    ctx.scale(facingSign * u, u);
+    if (libItem && libSprite) {
+      const drawW = libItem.footprintRatio * 100;
+      const drawH = drawW / libSprite.aspectRatio;
+      const drawX = -drawW / 2;
+      const drawY = -drawH;
+      ctx.drawImage(libSprite.canvas, drawX, drawY, drawW, drawH);
+      footY = groundY - hopOffsetY + (drawY + libItem.mountY * drawH) * u;
+      mountFrontX = drawW * 0.42;
+      mountStandY = drawY + Math.min(0.68, libItem.mountY + 0.14) * drawH;
+    } else {
+      const mount = drawParadeVehicle(ctx, ev.vehicleId, elapsedSec);
+      footY = groundY - hopOffsetY + mount.footY * u;
+      mountFrontX = mount.frontX;
+      mountStandY = mount.standY;
+    }
+    ctx.restore();
+  }
+
+  // Subtle warm radial halo behind active speaker when sharing scene with listener(s)
+  if (drewAnyListener) {
+    ctx.save();
+    const haloY = footY - charHeight * 0.56;
+    const haloR = charHeight * 0.62;
+    const halo = ctx.createRadialGradient(centerX, haloY, charHeight * 0.08, centerX, haloY, haloR);
+    halo.addColorStop(0, 'rgba(255, 236, 179, 0.24)');
+    halo.addColorStop(0.52, 'rgba(255, 215, 0, 0.08)');
+    halo.addColorStop(1, 'rgba(255, 215, 0, 0)');
+    ctx.fillStyle = halo;
+    ctx.beginPath();
+    ctx.arc(centerX, haloY, haloR, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Draw FULL-BODY transparent active speaker cutout (full brightness, crisp focus!)
+  const rendered = drawParadeFullBodyCharacter(
+    ctx,
+    centerX,
+    footY,
+    stageMetrics,
+    facingSign,
+    ev.action === 'think_pause' ? elapsedSec * 0.45 : elapsedSec,
+    cutout,
+    { alpha: 1.0, isListener: false }
+  );
+  actualCharW = rendered.drawW;
+  actualCharH = rendered.drawH;
+
+  // Subtle thinking cue (?) during obstacle/river question while waiting at bank
+  if (ev.beat === 'question' && !ev.allowedToCross) {
+    drawSubtleQuestionCue(
+      ctx,
+      centerX + facingSign * (actualCharW * 0.48),
+      footY - actualCharH * 0.92,
+      Math.max(18, Math.round(charHeight * 0.13)),
+      elapsedSec
+    );
+  }
+
+  // Microphone ONLY when explicitly justified by the script (interview/podcast/stage)
+  if (ev.showMicrophone) {
+    ctx.save();
+    ctx.translate(centerX, groundY - hopOffsetY);
+    ctx.scale(facingSign * u, u);
+    const halfCharWInU = (actualCharW / 2) / u;
+    const charHInU = actualCharH / u;
+    const micLocalX = Math.max(mountFrontX + 8, halfCharWInU + 12);
+    const micLocalY = ((footY - (groundY - hopOffsetY)) / u) - charHInU * PARADE_PROPORTION_STANDARD.micMountHeightRatio;
+    drawParadeMicrophone(ctx, micLocalX, micLocalY, mountFrontX - 2, mountStandY, turnPlan.accentColor, elapsedSec);
+    ctx.restore();
+  }
+};
+
+/**
+ * Main entry point called by renderMotionSceneFrame to draw the character layer.
+ * Uses the event-driven Narrative Stage whenever `narrativeEvent` is supplied;
+ * falls back cleanly to legacy parade behavior only for callers without events.
+ */
+export const drawCharacterParadeLayer = (context: ParadeRenderContext): void => {
+  if (context.narrativeEvent) {
+    drawNarrativeStageLayer({ ...context, narrativeEvent: context.narrativeEvent });
+    return;
+  }
+
+  const {
+    ctx,
+    width,
+    height,
+    isPortrait,
+    subtitleStyle,
+    elapsedMs,
+    turnProgress,
+    turnPlan,
+    avatarImg,
+    avatarCutout,
+  } = context;
+
   const elapsedSec = elapsedMs / 1000;
   const metrics = getParadeMetrics(width, height, isPortrait, subtitleStyle);
   const u = metrics.u;
@@ -1780,11 +2188,9 @@ export const drawCharacterParadeLayer = ({
     shadowHalfW: 44,
   };
 
-  // Check if this turn uses a real 3D sprite from /public/assets/parade/
   const libItem = getParadeLibraryItem(turnPlan.vehicle);
   const libSprite = libItem ? getCachedVehicleSprite(libItem.id) : null;
   if (libItem && !libSprite) {
-    // Non-blocking warm-up so subsequent frames immediately upgrade from fallback to 3D sprite
     void preloadParadeVehicleSprite(libItem.id);
   }
 
@@ -1793,7 +2199,6 @@ export const drawCharacterParadeLayer = ({
     ? 6 * u + Math.sin(elapsedSec * 4.2) * (4.5 * u)
     : Math.abs(Math.sin(elapsedSec * 7.2)) * (3.2 * u);
 
-  // Soft contact shadow anchored directly below vehicle wheels/body
   const shadowHalfW = libItem ? Math.round((libItem.footprintRatio * 50) * u) : 48 * u;
   ctx.fillStyle = isHover ? 'rgba(0, 0, 0, 0.28)' : 'rgba(0, 0, 0, 0.44)';
   ctx.beginPath();
@@ -1805,13 +2210,11 @@ export const drawCharacterParadeLayer = ({
   ctx.scale(facingSign * u, u);
 
   if (libItem && libSprite) {
-    // Render real 3D Pixar vehicle sprite anchored flush at ground (y=0)
     const drawW = libItem.footprintRatio * 100;
     const drawH = drawW / libSprite.aspectRatio;
     const drawX = -drawW / 2;
     const drawY = -drawH;
 
-    // Gentle tilt for playful motion
     ctx.save();
     const vehicleTilt = isHover
       ? Math.sin(elapsedSec * 3.1) * 0.025
@@ -1835,14 +2238,11 @@ export const drawCharacterParadeLayer = ({
 
   ctx.restore();
 
-  // Second pass: Full-body transparent character cutout (un-mirrored to preserve identity & details!)
   const charScreenX = centerX + facingSign * mount.footX * u;
   const footScreenY = metrics.groundY - bobY + mount.footY * u;
-  let actualCharW = metrics.charHeight * 0.68;
-  let actualCharH = metrics.charHeight;
 
   if (turnPlan.speakerType === 'character' && cutout) {
-    const rendered = drawParadeFullBodyCharacter(
+    drawParadeFullBodyCharacter(
       ctx,
       charScreenX,
       footScreenY,
@@ -1851,25 +2251,9 @@ export const drawCharacterParadeLayer = ({
       elapsedSec,
       cutout
     );
-    actualCharW = rendered.drawW;
-    actualCharH = rendered.drawH;
   } else {
-    // Narrator golden quill & sparkle emblem above the flying storybook
     drawNarratorEmblem(ctx, charScreenX, footScreenY, metrics.charHeight, elapsedSec);
-    actualCharW = metrics.charHeight * 0.56;
-    actualCharH = metrics.charHeight * 0.65;
   }
-
-  // Third pass: Constant Microphone cleanly IN FRONT of the character (at chest/chin level, never over eyes!)
-  ctx.save();
-  ctx.translate(centerX, metrics.groundY - bobY);
-  ctx.scale(facingSign * u, u);
-  const halfCharWInU = (actualCharW / 2) / u;
-  const charHInU = actualCharH / u;
-  const micLocalX = Math.max(mount.frontX + 10, halfCharWInU + 14);
-  const micLocalY = mount.footY - charHInU * PARADE_PROPORTION_STANDARD.micMountHeightRatio;
-  drawParadeMicrophone(ctx, micLocalX, micLocalY, mount.frontX - 2, mount.standY, turnPlan.accentColor, elapsedSec);
-  ctx.restore();
 
   ctx.restore();
 };

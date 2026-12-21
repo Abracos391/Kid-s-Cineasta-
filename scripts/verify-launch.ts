@@ -22,6 +22,11 @@ import path from 'path';
 import { getParadeLibraryItems } from '../services/paradeLibrary';
 import { buildStoryParadePlans } from '../services/characterParadeEngine';
 import {
+  buildStoryNarrativePlan,
+  auditStoryDirection,
+  SCI_FI_VEHICLE_IDS,
+} from '../services/narrativeDirector';
+import {
   getStoryEffectsLibraryItems,
   validateAndSanitizeEffectCues,
   detectKeywordEffectCues,
@@ -225,6 +230,165 @@ assert(serverTs.includes('ttsModelCooldownUntil'), 'server.ts deve manter failov
 assert(!/AIza[0-9A-Za-z\-_]{20,}/.test(serverTs), 'server.ts não pode conter API key hardcoded');
 
 console.log('✅ Todos os guardas de regressão de câmera, áudio, plano pago, segurança e biblioteca passaram.');
+
+// 9. Event-Driven Narrative Director Acceptance Criteria
+section('9. Direção de Cena por Eventos & Critérios de Aceitação');
+
+const riverChapters = [
+  {
+    title: 'A Travessia do Rio',
+    text: 'Eles chegaram à margem de um rio cristalino na floresta.',
+    visualDescription: 'Floresta iluminada com um rio azul calmo atravessando o centro.',
+    dialogueTurns: [
+      { id: 'r0', speakerType: 'narrator' as const, speakerName: 'Narrador', text: 'Eles chegaram à margem de um rio na floresta.' },
+      { id: 'r1', speakerType: 'character' as const, avatarId: 'a1', speakerName: 'Maria', text: 'Como vamos atravessar o rio?' },
+      { id: 'r2', speakerType: 'character' as const, avatarId: 'a2', speakerName: 'Lucas', text: 'Hmm, deixa eu olhar direito...' },
+      { id: 'r3', speakerType: 'character' as const, avatarId: 'a2', speakerName: 'Lucas', text: 'Vamos usar as bolhas que saem do rio!' },
+      { id: 'r4', speakerType: 'character' as const, avatarId: 'a1', speakerName: 'Maria', text: 'Eba, conseguimos chegar ao outro lado!' },
+    ],
+  },
+];
+
+const riverPlan = buildStoryNarrativePlan(riverChapters as any, 'natureza e floresta mágica', '16:9');
+const rNarrator = riverPlan.get('0:0')!;
+const rQuestion = riverPlan.get('0:1')!;
+const rWait = riverPlan.get('0:2')!;
+const rDecision = riverPlan.get('0:3')!;
+const rCelebrate = riverPlan.get('0:4')!;
+
+assert(rNarrator.action === 'narrator_offscreen' && !rNarrator.showNarratorBook, 'Narrador deve ficar fora de quadro sem livro voador por padrão');
+assert(rNarrator.scaleRatio === 0.38, `Escala wide 16:9 calibrada deve ser 0.38 (veio ${rNarrator.scaleRatio})`);
+assert(rQuestion.beat === 'question' && !rQuestion.allowedToCross, 'Pergunta do rio NÃO pode autorizar travessia antes da resposta');
+assert(rQuestion.targetAnchorX <= 0.32 && !rQuestion.useVehicle, 'Personagem deve parar na margem esquerda sem veículo durante a pergunta');
+assert(rWait.beat === 'pause' && !rWait.allowedToCross, 'Fala de pausa antes da resposta deve continuar segurando na margem');
+assert(rDecision.beat === 'decision' && rDecision.allowedToCross && rDecision.action === 'cross_water', 'Resposta deve autorizar a travessia do rio');
+assert(rDecision.bridgeEffectHint === 'bubbles', 'Decisão sobre bolhas deve acionar travessia em bolhas');
+assert(rDecision.requiresDecisionKey === '0:3', 'Travessia deve declarar dependência explícita da decisão');
+assert(rQuestion.scaleRatio === 0.50 && rQuestion.scaleRatio >= 0.35 && rQuestion.scaleRatio <= 0.72, `Escala média 16:9 calibrada (${rQuestion.scaleRatio}) deve ser 0.50`);
+assert(rQuestion.foregroundGrounding === 'foliage', 'Cena de natureza deve usar primeiro plano sutil de folhagem');
+assert(rQuestion.backgroundBlurPx > 0 && rQuestion.backgroundDimAlpha > 0, 'Pergunta/pausa deve aplicar desfoque e escurecimento sutil de fundo');
+assert(!rQuestion.showMicrophone && !rDecision.showMicrophone && !rCelebrate.showMicrophone, 'Microfones devem ficar ocultos quando não há entrevista/podcast/show');
+
+// Speaker/listener turn-taking: BOTH characters visible, separated cleanly, listener waits on left bank before decision
+assert(Array.isArray(rQuestion.listeners) && rQuestion.listeners.length === 1, 'Pergunta no diálogo deve exibir ouvinte simultâneo');
+assert(rQuestion.listeners![0].speakerName === 'Lucas', 'Lucas deve aparecer como ouvinte enquanto Maria pergunta');
+assert(rQuestion.listeners![0].anchorX <= 0.45, 'Ouvinte Lucas também deve permanecer na margem esquerda antes da decisão');
+assert(Math.abs(rQuestion.listeners![0].anchorX - rQuestion.targetAnchorX) >= 0.139, 'Falante e ouvinte devem manter separação horizontal >= 0.14');
+
+assert(Array.isArray(rDecision.listeners) && rDecision.listeners.length === 1, 'Travessia no diálogo deve manter ouvinte observando da margem');
+assert(rDecision.listeners![0].speakerName === 'Maria' && rDecision.listeners![0].anchorX === 0.17, 'Maria deve observar da margem esquerda (0.17) enquanto Lucas atravessa');
+
+// Calibrated 9:16 portrait scales + closeup depth-of-field blur/dim
+const portraitPlan = buildStoryNarrativePlan(
+  [
+    {
+      title: 'Diálogo Vertical',
+      text: 'Conversa na sala.',
+      dialogueTurns: [
+        { id: 'p0', speakerType: 'character' as const, avatarId: 'a1', speakerName: 'Maria', text: 'Oi, eu acabei de chegar na sala com o meu caderno novo.' },
+        { id: 'p1', speakerType: 'character' as const, avatarId: 'a2', speakerName: 'Lucas', text: 'Gostei dessa cor azul.' },
+      ],
+    },
+  ] as any,
+  'escola',
+  '9:16'
+);
+assert(portraitPlan.get('0:0')!.scaleRatio === 0.39, `Escala média 9:16 deve ser 0.39 (veio ${portraitPlan.get('0:0')!.scaleRatio})`);
+assert(portraitPlan.get('0:1')!.shotType === 'closeup' && portraitPlan.get('0:1')!.scaleRatio === 0.46, 'Closeup 9:16 deve ser 0.46');
+assert(portraitPlan.get('0:1')!.backgroundBlurPx === 3.5 && portraitPlan.get('0:1')!.backgroundDimAlpha === 0.24, 'Closeup deve aplicar desfoque 3.5px e dim 0.24');
+
+const landscapeCloseup = buildStoryNarrativePlan(
+  [
+    {
+      title: 'Close 16:9',
+      text: 'Conversa no bosque.',
+      dialogueTurns: [
+        { id: 'c0', speakerType: 'character' as const, avatarId: 'a1', speakerName: 'Maria', text: 'Olha aquela árvore antiga.' },
+        { id: 'c1', speakerType: 'character' as const, avatarId: 'a2', speakerName: 'Lucas', text: 'Ela parece bem alta.' },
+      ],
+    },
+  ] as any,
+  'floresta',
+  '16:9'
+);
+assert(landscapeCloseup.get('0:1')!.shotType === 'closeup' && landscapeCloseup.get('0:1')!.scaleRatio === 0.66, 'Closeup 16:9 calibrado deve ser 0.66');
+assert(landscapeCloseup.get('0:1')!.backgroundBlurPx === 3.5 && landscapeCloseup.get('0:1')!.backgroundDimAlpha === 0.24, 'Closeup 16:9 deve aplicar desfoque 3.5px e dim 0.24');
+
+// Static pipeline guards for DoF blur, foreground grounding, castAvatars forwarding, and listener rendering
+const motionEngineSrc = readText('services/cineastaMotionEngine.ts');
+assert(motionEngineSrc.includes('backgroundBlurPx') && motionEngineSrc.includes('backgroundDimAlpha'), 'cineastaMotionEngine deve aplicar desfoque/dim de fundo nos closes');
+assert(motionEngineSrc.includes('drawForegroundGroundingLayer'), 'cineastaMotionEngine deve desenhar camada sutil de primeiro plano após os pés');
+assert(motionEngineSrc.includes('castAvatars,\n      speakerName:'), 'cineastaMotionEngine deve encaminhar castAvatars para drawCharacterParadeLayer');
+
+const paradeEngineSrc = readText('services/characterParadeEngine.ts');
+assert(paradeEngineSrc.includes('ev.listeners') && paradeEngineSrc.includes('isListener: true'), 'characterParadeEngine deve renderizar ouvintes simultâneos calmos e em segundo plano');
+assert(paradeEngineSrc.includes('drewAnyListener'), 'characterParadeEngine deve destacar o falante ativo com halo suave quando há ouvinte');
+
+// Nature theme MUST block futuristic/sci-fi vehicles in both Narrative Plan and legacy Parade Plan
+const natureParadePlans = buildStoryParadePlans(
+  [
+    {
+      title: 'Bosque Feliz',
+      text: 'Passeando pela floresta entre flores e árvores.',
+      dialogueTurns: Array.from({ length: 12 }, (_, idx) => ({
+        id: `n${idx}`,
+        speakerType: 'character' as const,
+        avatarId: `c${idx % 2}`,
+        speakerName: idx % 2 === 0 ? 'Ana' : 'Beto',
+        text: `Que lindo jardim cheio de flores número ${idx + 1}!`,
+      })),
+    },
+  ] as any,
+  'natureza e floresta'
+);
+for (const p of natureParadePlans.values()) {
+  assert(!SCI_FI_VEHICLE_IDS.has(p.vehicle), `Tema natureza NÃO pode receber veículo futurista (${p.vehicle})`);
+}
+
+// Explicit interview/podcast turn may show microphone; explicit magic book turn may show book
+const specialPlan = buildStoryNarrativePlan(
+  [
+    {
+      title: 'Palco',
+      text: 'Entrevista no palco.',
+      dialogueTurns: [
+        { id: 's0', speakerType: 'narrator' as const, speakerName: 'Narrador', text: 'Vamos abrir o livro mágico da história.' },
+        { id: 's1', speakerType: 'character' as const, avatarId: 'a1', speakerName: 'Téo', text: 'Bem-vindos à nossa entrevista no podcast!' },
+      ],
+    },
+  ] as any,
+  'escola',
+  '16:9'
+);
+assert(specialPlan.get('0:0')!.showNarratorBook === true, 'Livro-locutor pode aparecer quando o texto cita explicitamente livro mágico');
+assert(specialPlan.get('0:1')!.showMicrophone === true, 'Microfone pode aparecer quando o texto cita entrevista/podcast');
+
+// Pre-export audit passes clean on valid river plan and flags broken injected event
+const riverAudit = auditStoryDirection(riverPlan, riverChapters as any, 'natureza e floresta mágica', [
+  { id: 'a1', name: 'Maria', image: '', description: '' },
+  { id: 'a2', name: 'Lucas', image: '', description: '' },
+]);
+assert(riverAudit.ok && riverAudit.issues.length === 0, `Auditoria da travessia do rio deve passar sem alertas (${riverAudit.issues.map(i => i.code).join(',')})`);
+
+const brokenPlan = new Map(riverPlan);
+brokenPlan.set('0:1', {
+  ...rQuestion,
+  action: 'cross_water',
+  allowedToCross: false,
+  useVehicle: true,
+  vehicleId: 'moto_foguete',
+  scaleRatio: 0.14,
+});
+const brokenAudit = auditStoryDirection(brokenPlan, riverChapters as any, 'natureza e floresta mágica', [
+  { id: 'a1', name: 'Maria', image: '', description: '' },
+  { id: 'a2', name: 'Lucas', image: '', description: '' },
+]);
+assert(!brokenAudit.ok, 'Auditoria deve bloquear plano com travessia prematura/veículo incompatível');
+assert(brokenAudit.issues.some((i) => i.code === 'premature_action'), 'Auditoria deve detectar premature_action');
+assert(brokenAudit.issues.some((i) => i.code === 'unjustified_vehicle'), 'Auditoria deve detectar unjustified_vehicle');
+assert(brokenAudit.issues.some((i) => i.code === 'character_too_small'), 'Auditoria deve detectar character_too_small');
+
+console.log('✅ Todos os critérios de aceitação da direção de cena por eventos passaram (rio, falante/ouvinte, escalas 16:9/9:16, desfoque, folhagem, filtros, auditoria).');
 
 console.log('\n══════════════════════════════════════');
 console.log(`RESULTADO FINAL: ${passed} verificações OK | ${failed} falhas`);
