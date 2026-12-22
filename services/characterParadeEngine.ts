@@ -71,6 +71,7 @@ export interface ParadeRenderContext {
   speakerName: string;
   emotion?: string;
   narrativeEvent?: NarrativeEvent;
+  hasCleanBackground?: boolean;
 }
 
 /**
@@ -1854,6 +1855,44 @@ const drawSubtleQuestionCue = (
 };
 
 /**
+ * Draws a crisp golden idea/spark cue beside the speaker during solution/decision beats.
+ */
+const drawSubtleIdeaCue = (
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  size: number,
+  elapsedSec: number
+) => {
+  const floatY = Math.sin(elapsedSec * 4.4) * (size * 0.12);
+  ctx.save();
+  ctx.translate(x, y + floatY);
+
+  const glow = ctx.createRadialGradient(0, 0, size * 0.1, 0, 0, size * 0.95);
+  glow.addColorStop(0, 'rgba(254, 240, 138, 0.85)');
+  glow.addColorStop(1, 'rgba(250, 204, 21, 0)');
+  ctx.fillStyle = glow;
+  ctx.beginPath();
+  ctx.arc(0, 0, size * 0.95, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#FACC15';
+  ctx.strokeStyle = 'rgba(15, 23, 42, 0.88)';
+  ctx.lineWidth = Math.max(2, size * 0.08);
+  ctx.beginPath();
+  ctx.arc(0, 0, size * 0.56, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#0F172A';
+  ctx.font = `900 ${Math.round(size * 0.72)}px "Fredoka", "Nunito", sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('!', 0, size * 0.03);
+  ctx.restore();
+};
+
+/**
  * Event-driven, grounded narrative stage renderer (R$ 0,00, deterministic, zero extra API calls).
  * Replaces tiny bottom-parade scrolling with intentional acting:
  *  - Proportional phone-legible scale (25%–40% of frame height on medium/closeup shots)
@@ -1876,15 +1915,11 @@ const drawNarrativeStageLayer = ({
   avatarCutout,
   castAvatars,
   narrativeEvent,
+  hasCleanBackground,
 }: ParadeRenderContext & { narrativeEvent: NarrativeEvent }): void => {
   const elapsedSec = elapsedMs / 1000;
   const ev = narrativeEvent;
   const baseMetrics = getParadeMetrics(width, height, isPortrait, subtitleStyle);
-
-  // Offscreen narrator — keeps the scene calm and focused without a distracting flying book!
-  if (ev.speakerType === 'narrator' && !ev.showNarratorBook) {
-    return;
-  }
 
   // Compute safe ground line honoring calibrated 16:9 (0.80) and 9:16 (0.72) grounding
   const maxSafeGroundY =
@@ -1892,9 +1927,55 @@ const drawNarrativeStageLayer = ({
       ? Math.round(height * 0.88)
       : Math.round(height * (isPortrait ? 0.73 : 0.80));
   const groundY = Math.min(maxSafeGroundY, Math.round(height * ev.groundYRatio));
-
-  // Head-top safety clamp so closeups never clip above y = 0.04 * height
   const maxHeadSafeH = Math.max(80, groundY - Math.round(height * 0.04));
+
+  // Offscreen narrator — renders OFFICIAL cast in a calm establishing wide shot when background is clean!
+  // Never leaves the scene empty or relies on fake miniature duplicates.
+  if (ev.speakerType === 'narrator' && !ev.showNarratorBook) {
+    if (hasCleanBackground && castAvatars && castAvatars.length > 0) {
+      const establishingCast = castAvatars.slice(0, 3);
+      const count = establishingCast.length;
+      const establishH = Math.min(Math.round(height * (isPortrait ? 0.31 : 0.40)), maxHeadSafeH);
+      const settleP = easeOutCubic(Math.min(1, turnProgress / 0.25));
+
+      establishingCast.forEach((member, idx) => {
+        const memberCutout = member.cutout || (member.img ? processAvatarCutout(member.img) : undefined);
+        if (!memberCutout) return;
+        const slotX =
+          count === 1
+            ? width * 0.5
+            : count === 2
+            ? width * (idx === 0 ? 0.34 : 0.66)
+            : width * (0.24 + idx * 0.26);
+        const facing: 1 | -1 = count === 1 ? 1 : slotX < width * 0.5 ? 1 : -1;
+        const gentleLift = (1 - settleP) * (establishH * 0.035);
+
+        ctx.save();
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.30)';
+        ctx.beginPath();
+        ctx.ellipse(slotX, groundY + 3, Math.round(establishH * 0.21), Math.max(4, Math.round(establishH * 0.028)), 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+
+        drawParadeFullBodyCharacter(
+          ctx,
+          slotX,
+          groundY - gentleLift,
+          {
+            ...baseMetrics,
+            charHeight: establishH,
+            maxCharWidth: Math.round(width * (isPortrait ? 0.40 : 0.28)),
+            groundY,
+          },
+          facing,
+          elapsedSec * 0.42 + idx * 0.9,
+          memberCutout,
+          { alpha: 0.94, isListener: true, shadowColor: 'rgba(0, 0, 0, 0.40)', shadowBlur: Math.max(6, establishH * 0.05) }
+        );
+      });
+    }
+    return;
+  }
   const charHeight = Math.min(Math.round(height * ev.scaleRatio), maxHeadSafeH);
   const stageMetrics: ParadeMetrics = {
     ...baseMetrics,
@@ -1939,8 +2020,13 @@ const drawNarrativeStageLayer = ({
   } else if (ev.action === 'celebrate') {
     hopOffsetY = Math.abs(Math.sin(elapsedSec * 6.0)) * (charHeight * 0.048);
   } else if (ev.action === 'think_pause' || ev.action === 'stand_talk') {
-    // Grounded steady presence (subtle breath only — no relentless scrolling!)
-    hopOffsetY = 0;
+    // Crisp gentle turn-handoff settle so switching speakers feels alive instead of static
+    if (ev.action === 'stand_talk' && !ev.keepOnEnter && turnProgress < 0.16) {
+      const settle = easeOutCubic(turnProgress / 0.16);
+      hopOffsetY = (1 - settle) * (charHeight * 0.025);
+    } else {
+      hopOffsetY = 0;
+    }
   }
 
   // Narrator book ONLY when explicitly justified by script ("livro mágico", etc.)
@@ -2114,13 +2200,26 @@ const drawNarrativeStageLayer = ({
   actualCharW = rendered.drawW;
   actualCharH = rendered.drawH;
 
-  // Subtle thinking cue (?) during obstacle/river question while waiting at bank
-  if (ev.beat === 'question' && !ev.allowedToCross) {
+  // Subtle thinking cue (?) strictly on genuine obstacle/confusion questions (NEVER on rhetorical suggestions!)
+  const shouldShowQuestion =
+    typeof ev.showQuestionCue === 'boolean'
+      ? ev.showQuestionCue
+      : ev.beat === 'question' && !ev.allowedToCross;
+  if (shouldShowQuestion) {
     drawSubtleQuestionCue(
       ctx,
       centerX + facingSign * (actualCharW * 0.48),
       footY - actualCharH * 0.92,
       Math.max(18, Math.round(charHeight * 0.13)),
+      elapsedSec
+    );
+  } else if (ev.beat === 'decision' && turnProgress < 0.65) {
+    // Crisp golden idea spark (!) rewarding curiosity when a character solves the obstacle
+    drawSubtleIdeaCue(
+      ctx,
+      centerX + facingSign * (actualCharW * 0.48),
+      footY - actualCharH * 0.92,
+      Math.max(16, Math.round(charHeight * 0.11)),
       elapsedSec
     );
   }

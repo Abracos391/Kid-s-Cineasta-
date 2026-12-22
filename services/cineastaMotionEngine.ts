@@ -13,7 +13,7 @@ import {
   drawStoryEffectsBackLayer,
   drawStoryEffectsAtmosphereLayer,
 } from './storyEffectsEngine';
-import { NarrativeEvent, ForegroundGrounding } from './narrativeDirector';
+import { NarrativeEvent, ForegroundGrounding, isDuplicateCastLayer } from './narrativeDirector';
 
 export { processAvatarCutout };
 export type { AvatarCutoutSprite };
@@ -537,9 +537,9 @@ export const drawLivingSceneLayers = (
     const targetHeight = height * targetRatio * baseScale * trimmedFactor;
     const targetWidth = targetHeight * imgAspect;
 
-    // Posição Y base de acordo com a altitude
+    // Posição Y base de acordo com a altitude (aves voam acima da cabeça dos personagens)
     let baseY = altitude === 'sky' 
-      ? height * 0.22 
+      ? height * (isPortrait ? 0.15 : 0.14)
       : height * (isPortrait ? 0.65 : 0.68);
 
     // Se o usuário especificou y customizado na camada, respeita
@@ -927,6 +927,7 @@ export const renderMotionSceneFrame = ({
   paradeTurnPlan,
   effectCues,
   narrativeEvent,
+  hasCleanBackground = false,
 }: {
   ctx: CanvasRenderingContext2D;
   canvas: HTMLCanvasElement;
@@ -951,6 +952,7 @@ export const renderMotionSceneFrame = ({
   paradeTurnPlan?: ParadeTurnPlan;
   effectCues?: StoryEffectCue[];
   narrativeEvent?: NarrativeEvent;
+  hasCleanBackground?: boolean;
 }) => {
   const width = canvas.width;
   const height = canvas.height;
@@ -1053,9 +1055,19 @@ export const renderMotionSceneFrame = ({
     ctx.restore();
   }
 
-  // 3. Draw Living Scene Layered Actors (walking / flying profile actors)
+  // 3. Draw ambient-only Living Scene layers (NEVER duplicate cast characters; hide ground layers during active dialogue!)
   if (livingLayers && livingLayers.length > 0) {
-    drawLivingSceneLayers(ctx, width, height, elapsedSec, livingLayers, isPortrait);
+    const castNames = (castAvatars || []).map((c) => c.name).filter(Boolean);
+    const isDialogueActive = Boolean(paradeEnabled && narrativeEvent && narrativeEvent.speakerType === 'character');
+    const safeAmbientLayers = livingLayers.filter((entry) => {
+      if (isDuplicateCastLayer(entry.layer, castNames)) return false;
+      const altitude = entry.layer.altitude || (entry.layer.movementType === 'fly_across' || entry.layer.animation === 'fly_across' ? 'sky' : 'ground');
+      if (isDialogueActive && altitude !== 'sky') return false;
+      return true;
+    });
+    if (safeAmbientLayers.length > 0) {
+      drawLivingSceneLayers(ctx, width, height, elapsedSec, safeAmbientLayers, isPortrait);
+    }
   }
 
   // 3B. Synchronized Story Effects — Atmosphere (soft rain/snow/bubbles/leaves above safe band)
@@ -1139,6 +1151,7 @@ export const renderMotionSceneFrame = ({
       speakerName: activeSpeaker?.speakerName || paradeTurnPlan.speakerName,
       emotion: activeSpeaker?.emotion,
       narrativeEvent,
+      hasCleanBackground,
     });
   } else if (activeSpeaker && castAvatars && castAvatars.length > 0 && (!livingLayers || livingLayers.length === 0)) {
     // Classic static active-speaker highlight when parade is disabled

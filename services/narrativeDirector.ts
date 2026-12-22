@@ -76,6 +76,8 @@ export interface NarrativeEvent {
   contactShadowAlpha: number;
   contactShadowScale: number;
   pauseHoldSec: number;
+  // Clear visual cues (only true on genuine doubts, never rhetorical suggestions!)
+  showQuestionCue?: boolean;
   // Flag for pre-export validation
   keepOnEnter: boolean;
   keepOnExit: boolean;
@@ -135,11 +137,15 @@ const SCI_FI_WORLD_REGEX =
 const QUESTION_REGEX =
   /\?|(\bcomo\s+(vamos|podemos|fazer|faço|faco|atravessar|passar|subir|chegar|sair)\b)|(\bo\s+que\s+(vamos|podemos|fazer)\b)/i;
 
+// Rhetorical suggestions / solutions that happen to end with "?" MUST NOT show a confused "?" cue!
+const RHETORICAL_SUGGESTION_REGEX =
+  /\b(que\s+tal\s+(usarmos|usar|tentarmos|tentar|fazermos|fazer|pegarmos|pegar|subirmos|subir|pularmos|pular|ir|colocar|colocarmos)|por\s+que\s+n[ãa]o\s+(usamos|usar|tentamos|tentar|fazemos|fazer)|e\s+se\s+a\s+gente|sem\s+problemas|j[áa]\s+sei|tive\s+uma\s+ideia|n[ãa]o\s+[ée]\s+incr[íi]vel|n[ãa]o\s+[ée]\s+legal|n[ãa]o\s+acham?)\b/i;
+
 const OBSTACLE_WATER_REGEX =
   /\b(rio|lago|riacho|água|agua|correnteza|margem|ponte|atravessar|atravessamos|travessia|do outro lado)\b/i;
 
 const DECISION_ANSWER_REGEX =
-  /\b(vamos\s+(usar|subir|pular|ir|atravessar|pegar|entrar)|podemos\s+(usar|subir|pular|ir|atravessar)|tive\s+uma\s+ideia|que\s+tal\s+usar|já\s+sei|ja\s+sei|por\s+cima\s+d[aoe]|em\s+cima\s+d[aoe]|usando\s+(as?|os?|um|uma))\b/i;
+  /\b(vamos\s+(usar|subir|pular|ir|atravessar|pegar|entrar|transformar|encaixar|colocar)|podemos\s+(usar|subir|pular|ir|atravessar)|tive\s+uma\s+ideia|que\s+tal\s+us(ar|armos)|sem\s+problemas|já\s+sei|ja\s+sei|por\s+cima\s+d[aoe]|em\s+cima\s+d[aoe]|usando\s+(as?|os?|um|uma))\b/i;
 
 const MIC_JUSTIFIED_REGEX =
   /\b(microfone|entrevista|podcast|palco|apresentação|apresentacao|jornal|repórter|reporter|rádio|radio|cantar\s+no\s+palco|show\s+de\s+talentos)\b/i;
@@ -149,6 +155,79 @@ const BOOK_JUSTIFIED_REGEX =
 
 const CELEBRATE_REGEX =
   /\b(conseguimos|eba|viva|chegamos|conseguiu|que\s+alegria|incrível|incrivel|vitória|vitoria|obrigad[oa]|parabéns|parabens|feliz)\b/i;
+
+const CAST_STOPWORDS = new Set([
+  'dos', 'das', 'com', 'para', 'por', 'uma', 'uns', 'umas', 'que', 'seu', 'sua',
+  'del', 'the', 'and', 'pro', 'pra', 'nao', 'sim', 'mais', 'muito', 'grande', 'pequeno',
+]);
+
+const GENERIC_HUMAN_LAYER_TOKENS = new Set([
+  'protagonista', 'protagonistas', 'protagonist', 'personagem', 'personagens', 'character', 'characters',
+  'avatar', 'avatares', 'narrador', 'narrator', 'apresentador', 'presenter', 'heroi', 'hero',
+  'menino', 'menina', 'garoto', 'garota', 'crianca', 'criancas', 'child', 'children', 'kid', 'kids',
+  'homem', 'mulher', 'senhor', 'senhora', 'man', 'woman', 'men', 'women', 'boy', 'girl',
+  'person', 'people', 'human', 'humans', 'pessoa', 'pessoas', 'humano', 'humanos',
+  'amigo', 'amigos', 'amiga', 'amigas', 'friend', 'friends', 'companheiro', 'companheiros',
+  'mecanico', 'mecanicos', 'artesao', 'artesaos', 'inventor', 'inventores', 'mechanic', 'artisan',
+]);
+
+const normalizeForMatch = (input: string = ''): string =>
+  input
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+
+/**
+ * Deterministic single-source-of-truth filter preventing duplicate protagonist/human stickers
+ * in the ambient `livingLayers` layer (e.g., miniature fake Olibarba or Sidney Lele).
+ * Keeps genuine ambient life & objects (peacock, bird, butterfly, fish, leaf, toy car, etc.).
+ */
+export const isDuplicateCastLayer = (
+  layer: { id?: string; assetPrompt?: string; asset_prompt?: string; justificativaCoerencia?: string; justificativa_coerencia?: string },
+  castNames: string[] = []
+): boolean => {
+  const rawCombined = [
+    layer.id || '',
+    layer.assetPrompt || layer.asset_prompt || '',
+    layer.justificativaCoerencia || layer.justificativa_coerencia || '',
+  ].join(' ');
+  const combined = normalizeForMatch(rawCombined);
+  const words = new Set(combined.split(/[^a-z0-9]+/).filter(Boolean));
+
+  // 1. Block any layer mentioning a real story character name (or significant token >= 3 chars)
+  for (const name of castNames) {
+    const cleanName = normalizeForMatch(name);
+    if (!cleanName) continue;
+    if (cleanName.length >= 3 && combined.includes(cleanName)) {
+      return true;
+    }
+    const tokens = cleanName.split(/[^a-z0-9]+/).filter((t) => t.length >= 3 && !CAST_STOPWORDS.has(t));
+    for (const token of tokens) {
+      if (words.has(token)) {
+        return true;
+      }
+    }
+  }
+
+  // 2. Block generic human / protagonist / presenter stickers (never replace real cast cutouts!)
+  const idAndJustification = normalizeForMatch(
+    `${layer.id || ''} ${layer.justificativaCoerencia || layer.justificativa_coerencia || ''}`
+  );
+  const idWords = idAndJustification.split(/[^a-z0-9]+/).filter(Boolean);
+  if (idWords.some((w) => GENERIC_HUMAN_LAYER_TOKENS.has(w))) {
+    return true;
+  }
+
+  // Also check explicit human subject patterns in the image prompt itself
+  if (
+    /\b(portrait|side view|profile|walking|standing|holding)\b.*\b(boy|girl|man|woman|guy|lady|person|child|kid|bearded|glasses|t-shirt|shirt)\b/i.test(combined) ||
+    /\b(bearded man|bald man|young boy|young girl|little boy|little girl|two friends|dois amigos|homem de barba|homem careca|com oculos|de oculos|camiseta)\b/i.test(combined)
+  ) {
+    return true;
+  }
+
+  return false;
+};
 
 const EXPLICIT_VEHICLE_MATCHERS: Array<{ regex: RegExp; vehicleId: string; sciFi?: boolean }> = [
   { regex: /\bfoguete\b/i, vehicleId: 'foguete_deitado', sciFi: true },
@@ -345,11 +424,13 @@ export const buildStoryNarrativePlan = (
       const keepOnEnter = Boolean(prevTurn && getSpeakerId(prevTurn) === speakerId);
       const keepOnExit = Boolean(nextTurn && getSpeakerId(nextTurn) === speakerId);
 
-      const isQuestion = QUESTION_REGEX.test(text);
+      const isRhetoricalSuggestion = RHETORICAL_SUGGESTION_REGEX.test(text);
+      const isQuestion = QUESTION_REGEX.test(text) && !isRhetoricalSuggestion;
       const mentionsWater = OBSTACLE_WATER_REGEX.test(text) || hasWaterInScene;
       const turnBridgeHint = detectBridgeHint(text);
       const isDecisionText =
         DECISION_ANSWER_REGEX.test(text) ||
+        isRhetoricalSuggestion ||
         Boolean(turnBridgeHint && waterQuestionAsked && !isQuestion);
 
       const showMicrophone =
@@ -462,7 +543,7 @@ export const buildStoryNarrativePlan = (
         useVehicle = false;
         vehicleId = undefined;
       } else if (isQuestion) {
-        // Any question slows down, holds position and frames the speaker clearly
+        // Genuine doubt/question slows down, holds position and frames the speaker clearly
         beat = 'question';
         shotType = 'closeup';
         action = keepOnEnter ? 'think_pause' : 'enter_and_stop';
@@ -470,6 +551,15 @@ export const buildStoryNarrativePlan = (
         cameraZoomStart = 1.04;
         cameraZoomEnd = 1.09;
         pauseHoldSec = 0.45;
+      } else if (isRhetoricalSuggestion && !hasWaterInScene) {
+        // Solution/suggestion phrased with "?" (e.g. "Que tal usarmos essa tampinha?") -> decision beat, NO "?" cue!
+        beat = 'decision';
+        shotType = 'medium';
+        action = 'stand_talk';
+        scaleRatio = mediumScale + 0.02;
+        cameraZoomStart = 1.02;
+        cameraZoomEnd = 1.06;
+        pauseHoldSec = 0.28;
       } else if (waterQuestionAsked && !waterDecisionKey && isDecisionText) {
         // RULE 2: Decision turn authorizes crossing! Uses matching prop (e.g., bubbles / leaf / turtle / boat)
         waterDecisionKey = key;
@@ -634,6 +724,7 @@ export const buildStoryNarrativePlan = (
         contactShadowAlpha: action === 'cross_water' && bridgeEffectHint === 'bubbles' ? 0.24 : 0.44,
         contactShadowScale: 1.0,
         pauseHoldSec,
+        showQuestionCue: beat === 'question' && !allowedToCross && !isRhetoricalSuggestion,
         keepOnEnter,
         keepOnExit,
       });

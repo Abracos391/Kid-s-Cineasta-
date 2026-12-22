@@ -25,6 +25,7 @@ import {
   buildStoryNarrativePlan,
   auditStoryDirection,
   SCI_FI_VEHICLE_IDS,
+  isDuplicateCastLayer,
 } from '../services/narrativeDirector';
 import {
   getStoryEffectsLibraryItems,
@@ -389,6 +390,62 @@ assert(brokenAudit.issues.some((i) => i.code === 'unjustified_vehicle'), 'Audito
 assert(brokenAudit.issues.some((i) => i.code === 'character_too_small'), 'Auditoria deve detectar character_too_small');
 
 console.log('✅ Todos os critérios de aceitação da direção de cena por eventos passaram (rio, falante/ouvinte, escalas 16:9/9:16, desfoque, folhagem, filtros, auditoria).');
+
+// 10. Anti-Duplication & Real-World India Video Regression Proof
+section('10. Fonte Única de Personagem & Regressões Reais (Vídeo da Índia)');
+
+const indiaCast = ['Olibarba', 'Sidney Lele'];
+// MUST BLOCK duplicate protagonists & generic humans
+assert(isDuplicateCastLayer({ id: 'olibarba_pequeno', assetPrompt: 'bearded man walking' }, indiaCast), 'Deve bloquear sticker duplicado de Olibarba');
+assert(isDuplicateCastLayer({ id: 'sidney_vassoura', assetPrompt: 'bald man sweeping floor' }, indiaCast), 'Deve bloquear sticker duplicado de Sidney');
+assert(isDuplicateCastLayer({ id: 'dois_amigos', justificativaCoerencia: 'os dois amigos andando na rua' }, indiaCast), 'Deve bloquear sticker genérico de dois amigos');
+assert(isDuplicateCastLayer({ id: 'mecanico_local', assetPrompt: 'friendly mechanic holding wrench' }, indiaCast), 'Deve bloquear sticker humano genérico (mecânico)');
+assert(isDuplicateCastLayer({ id: 'protagonista_1', assetPrompt: 'cartoon boy walking side view' }, indiaCast), 'Deve bloquear sticker de protagonista/menino');
+
+// MUST ALLOW genuine ambient animals & non-human objects
+assert(!isDuplicateCastLayer({ id: 'pavao_azul', assetPrompt: 'colorful blue peacock flying to the right' }, indiaCast), 'Deve permitir pavão voando no céu');
+assert(!isDuplicateCastLayer({ id: 'passarinho_verde', assetPrompt: 'cute green bird flying' }, indiaCast), 'Deve permitir passarinho ambiente');
+assert(!isDuplicateCastLayer({ id: 'borboleta_dourada', assetPrompt: 'golden butterfly fluttering' }, indiaCast), 'Deve permitir borboleta ambiente');
+assert(!isDuplicateCastLayer({ id: 'carrinho_madeira', assetPrompt: 'small wooden toy car rolling' }, indiaCast), 'Deve permitir objeto carrinho de madeira');
+assert(!isDuplicateCastLayer({ id: 'peixe_rio', assetPrompt: 'happy orange fish swimming' }, indiaCast), 'Deve permitir peixe ambiente');
+
+// Rhetorical suggestion from the real video MUST NOT display "?" cue!
+const indiaChapters = [
+  {
+    title: 'A Oficina',
+    text: 'Na oficina de brinquedos, os amigos encontraram um carrinho sem roda.',
+    visualDescription: 'Oficina colorida de brinquedos de madeira na Índia.',
+    dialogueTurns: [
+      { id: 'i0', speakerType: 'narrator' as const, speakerName: 'Narrador', text: 'Na oficina, eles encontraram um carrinho sem roda.' },
+      { id: 'i1', speakerType: 'character' as const, avatarId: 'o1', speakerName: 'Olibarba', text: 'Sem problemas! Na arte indiana, tudo se reaproveita. Que tal usarmos essa tampinha de metal e um anel de borracha?' },
+      { id: 'i2', speakerType: 'character' as const, avatarId: 's1', speakerName: 'Sidney Lele', text: 'Vamos transformar coisas simples em algo novinho!' },
+    ],
+  },
+];
+const indiaPlan = buildStoryNarrativePlan(indiaChapters as any, 'aventura na Índia', '16:9');
+assert(indiaPlan.get('0:1')!.showQuestionCue === false, 'Sugestão retórica "Que tal usarmos..." NÃO pode exibir balão ?');
+assert(indiaPlan.get('0:1')!.beat === 'decision', 'Sugestão de solução deve ser classificada como beat decision');
+assert(rQuestion.showQuestionCue === true, 'Pergunta real do rio ("Como vamos atravessar?") DEVE exibir balão ?');
+
+// Pipeline guards proving zero-duplication is enforced end-to-end
+const playerSrc = readText('components/CineastaPlayer.tsx');
+assert(playerSrc.includes('chap.livingScene?.backgroundImageUrl || chap.generatedImage'), 'CineastaPlayer deve priorizar cenário vazio sobre ilustração do livro');
+assert(playerSrc.includes('.filter((l) => !isDuplicateCastLayer(l, castNames))'), 'CineastaPlayer deve filtrar duplicatas ANTES de pagar por stickers');
+assert(playerSrc.includes('hasCleanBackground:'), 'CineastaPlayer deve informar hasCleanBackground para o enquadramento do narrador');
+
+const geminiSrc = readText('services/geminiService.ts');
+assert(geminiSrc.includes('PROIBIDO DUPLICAR O ELENCO'), 'generateLivingScenePackage deve proibir duplicar personagens do elenco');
+assert(geminiSrc.includes('100% EMPTY architectural and landscape background stage'), 'generateLayerBackgroundImage deve exigir fundo 100% vazio sem pessoas');
+
+const motionSrc = readText('services/cineastaMotionEngine.ts');
+assert(motionSrc.includes('isDuplicateCastLayer(entry.layer, castNames)'), 'cineastaMotionEngine deve remover duplicatas em tempo de execução (inclusive histórias antigas)');
+assert(motionSrc.includes('isDialogueActive && altitude !== \'sky\''), 'cineastaMotionEngine deve esconder layers terrestres durante diálogo ativo');
+
+const paradeSrc = readText('services/characterParadeEngine.ts');
+assert(paradeSrc.includes('establishingCast') && paradeSrc.includes('ev.showQuestionCue'), 'characterParadeEngine deve usar elenco oficial no narrador e respeitar showQuestionCue');
+assert(paradeSrc.includes('drawSubtleIdeaCue'), 'characterParadeEngine deve destacar momentos de solução com pista visual (!)');
+
+console.log('✅ Todos os testes anti-duplicação e coerência do vídeo da Índia passaram.');
 
 console.log('\n══════════════════════════════════════');
 console.log(`RESULTADO FINAL: ${passed} verificações OK | ${failed} falhas`);

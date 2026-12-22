@@ -1354,7 +1354,7 @@ export const generateLayerStickerImage = async (assetPrompt: string): Promise<st
 };
 
 export const generateLayerBackgroundImage = async (backgroundPrompt: string, aspectRatio: '16:9' | '9:16' = '16:9'): Promise<string> => {
-  const prompt = `${backgroundPrompt}. STRICT CONSTRAINT: Empty scene, no characters, no people, no animals, absolutely ZERO text, no words, no letters, no logos, no watermark, pure background art`;
+  const prompt = `${backgroundPrompt}. STRICT CONSTRAINT: 100% EMPTY architectural and landscape background stage. ZERO people, ZERO human figures, ZERO men, ZERO women, ZERO children, ZERO characters, ZERO portraits, ZERO crowds, ZERO animals, absolutely ZERO text, no words, no letters, no logos, no watermark, pure clean background art ready for animation`;
   try {
     const response = await callServerGemini({
       model: 'gemini-3.1-flash-lite-image',
@@ -1387,19 +1387,18 @@ export const generateLivingScenePackage = async (
   charactersDesc: string = ''
 ): Promise<LivingScenePackageResponse> => {
   const prompt = `
-Você é o DIRETOR DE ANIMAÇÃO DE CENAS VIVAS do Cineasta Kids. Sua função é transformar a história em um pacote de ATORES DE CENA EM MOVIMENTO REAL (animais e personagens caminhando e participando ativamente da história).
+Você é o DIRETOR DE CENÁRIO E AMBIENTAÇÃO do Cineasta Kids. Sua função é gerar:
+1. Um FUNDO 100% VAZIO (sem nenhuma pessoa, sem nenhum protagonista, sem multidões, sem animais).
+2. Opcionalmente, de 0 a 2 elementos de VIDA AMBIENTAL (somente animais/aves/objetos secundários — NUNCA pessoas ou protagonistas do elenco!).
 
 REGRAS DE OURO - NUNCA QUEBRE:
-1. ATORES EM MOVIMENTO REAL (ZERO SELOS ESTÁTICOS): Os elementos NÃO são selos ou adesivos fixos nos cantos da tela. Eles são ANIMAIS e PERSONAGENS que ATRAVESSAM A TELA CAMINHANDO (walk_across) ou ENTRAM ANDANDO e param para participar (enter_and_stay), ou VOAM (fly_across).
-2. COERÊNCIA TEMÁTICA TOTAL: Apenas crie animais e personagens que pertençam ao universo da história. Se for floresta: leão, raposa, macaco, passarinho. Se for conto de fadas: cavalinho, coelho, princesa. Zero anacronismos.
-3. VISTA DE PERFIL + PADRÃO DE PROPORÇÃO (REFERÊNCIA BOTKIDS): O asset_prompt DEVE gerar personagem/animal DE CORPO INTEIRO (nunca em círculo ou busto!) ocupando ~75% da altura do quadro com margem branca ao redor. Quando o personagem estiver andando de skate, patinete, bicicleta, carrinho ou animal, o transporte deve ficar claramente EMBAIXO dos pés com comprimento proporcional (80% a 110% da altura do personagem). Exemplos:
-   - "full body profile side view of [personagem] riding a wooden skateboard with chunky yellow wheels directly beneath feet, skateboard length ~85% of character height, Pixar 3D animated style, isolated on clean solid pure white background #FFFFFF"
-   - "full body profile side view of [animal/personagem] walking, Pixar 3D animated style, isolated on clean solid pure white background #FFFFFF"
-4. ESCALA PADRÃO (position.scale): Use scale entre 0.90 e 1.05 para atores/veículos de solo (garante ~22%-26% da altura do vídeo 16:9, bem legível e sem invadir a cena principal) e entre 0.85 e 1.00 para aves/insetos aéreos (~11%-13% da altura).
-5. SINCRONIA COM A NARRATIVA: Identifique o momento da história em que cada animal/ação acontece e configure enter_at_seconds para sincronizar com a narração (ex: 0.5s para o primeiro, 3.5s para o segundo).
-6. DURAÇÃO DA TRAVESSIA: duration_seconds deve ser de 5.0 a 8.0 segundos para um passo natural e cadenciado.
-7. ALTITUDE: Animais terrestres/veículos usam altitude "ground" (ficam no chão do cenário). Aves/insetos usam altitude "sky" (voam no céu).
-8. NÚMERO DE ATORES: 1 a 3 atores dinâmicos por cena para garantir clareza visual e foco das crianças.
+1. PROIBIDO DUPLICAR O ELENCO: Os personagens principais da história JÁ TÊM avatares 3D oficiais renderizados por cima do vídeo pelo motor de diálogo. NUNCA gere stickers de pessoas, meninos, meninas, amigos, homens, mulheres, mecânicos, artesãos, inventores ou qualquer nome listado abaixo em ELENCO PROIBIDO.
+2. APENAS VIDA AMBIENTAL / OBJETOS: Só crie layers se a cena citar algo não-humano que dê vida ao fundo (ex.: pavão, passarinho, borboleta, folhas voando, nuvem, peixe, brinquedo, carrinho de madeira). Prefira elementos aéreos (altitude "sky") para nunca atrapalhar os personagens que conversam no chão. Se não houver animal ou objeto claro, retorne "layers": [].
+3. COERÊNCIA TEMÁTICA TOTAL: Tudo deve pertencer ao universo real da cena. Zero anacronismos.
+4. VISTA DE PERFIL + FUNDO BRANCO: Quando criar um animal/objeto, o asset_prompt DEVE ser de corpo inteiro em vista lateral olhando para a DIREITA, isolado em fundo branco puro #FFFFFF.
+5. ESCALA E DURAÇÃO: position.scale entre 0.80 e 0.95; duration_seconds entre 5.0 e 8.0 segundos.
+6. ALTITUDE: Aves/insetos/folhas usam altitude "sky". Objetos/animais pequenos de solo usam altitude "ground".
+7. QUANTIDADE MÁXIMA: 0 a 2 layers por cena (menos poluição visual e menor custo).
 
 FORMATO DE SAÍDA OBRIGATÓRIO - JSON PURO:
 {
@@ -1409,18 +1408,18 @@ FORMATO DE SAÍDA OBRIGATÓRIO - JSON PURO:
     "tema_central": "string",
     "mood_visual": "string"
   },
-  "background_prompt": "empty scenic background of [local da historia], 3D Pixar children animated movie background, empty floor, no characters, no animals, beautiful lighting",
+  "background_prompt": "100% empty scenic background stage of [local da historia], 3D Pixar children animated movie background, completely empty street/floor, NO people, NO humans, NO characters, NO crowds, NO animals, beautiful warm cinematic lighting",
   "layers": [
     {
-      "id": "animal_principal",
-      "asset_prompt": "full body profile side view of a cute friendly [animal/personagem citado] walking, Pixar 3D style, vibrant colors, isolated on solid pure plain white background #FFFFFF",
-      "justificativa_coerencia": "animal/personagem protagonista da ação citada na narração",
-      "movement_type": "walk_across",
+      "id": "ave_ambiente",
+      "asset_prompt": "full body side profile of a colorful bird flying to the right, Pixar 3D animated style, vibrant colors, isolated on solid pure plain white background #FFFFFF",
+      "justificativa_coerencia": "ave típica do ambiente trazendo vida suave ao fundo sem duplicar personagens",
+      "movement_type": "fly_across",
       "direction": "left_to_right",
-      "altitude": "ground",
-      "enter_at_seconds": 0.5,
+      "altitude": "sky",
+      "enter_at_seconds": 0.6,
       "duration_seconds": 6.5,
-      "position": {"x": 50, "y": 70, "scale": 0.85}
+      "position": {"x": 50, "y": 18, "scale": 0.85}
     }
   ],
   "title_animation": "cineasta_kids_gold_pop"
@@ -1428,7 +1427,7 @@ FORMATO DE SAÍDA OBRIGATÓRIO - JSON PURO:
 
 HISTÓRIA: ${storyText}
 ${theme ? `Tema da história: ${theme}` : ''}
-${charactersDesc ? `Personagens da história: ${charactersDesc}` : ''}
+${charactersDesc ? `ELENCO PROIBIDO NESTA CAMADA (NÃO CRIE STICKERS PARA ESTES PERSONAGENS/PESSOAS): ${charactersDesc}` : ''}
 `;
 
   const livingSceneSchema = {

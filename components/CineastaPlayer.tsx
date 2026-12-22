@@ -46,6 +46,7 @@ import { scheduleEffectSfx } from '../services/storyEffectsAudio';
 import {
   buildStoryNarrativePlan,
   auditStoryDirection,
+  isDuplicateCastLayer,
 } from '../services/narrativeDirector';
 
 interface VoiceFailureItem {
@@ -206,27 +207,28 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
   // Preload Scene, Avatar and Living Layer Images
   useEffect(() => {
     const preloadAll = async () => {
-      // Preload Chapter Images
+      const castNames = (story.characters || []).map((c) => c.name).filter(Boolean);
+      // Preload Chapter Images (ALWAYS prefer clean empty video background over book illustration!)
       for (let i = 0; i < chapters.length; i++) {
         const chap = chapters[i];
-        if (chap.generatedImage && !preloadedChapterImages.current.has(i)) {
-          const img = await preloadImageSafe(chap.generatedImage);
+        const videoBgUrl = chap.livingScene?.backgroundImageUrl || chap.generatedImage;
+        if (videoBgUrl && !preloadedChapterImages.current.has(i)) {
+          const img = await preloadImageSafe(videoBgUrl);
           preloadedChapterImages.current.set(i, img);
         }
 
-        // Preload Living Scene Layers with border flood-fill cutout (falls back to chroma key if needed)
+        // Preload Living Scene ambient layers (deterministically drop duplicate cast/human stickers)
         if (chap.livingScene?.layers && chap.livingScene.layers.length > 0) {
           const loadedLayers: { layer: LivingSceneLayer; img: HTMLImageElement | HTMLCanvasElement }[] = [];
           for (const l of chap.livingScene.layers) {
-            if (l.imageUrl) {
-              const lImg = await preloadImageSafe(l.imageUrl);
-              const layerCutout = processAvatarCutout(lImg);
-              const cleanCanvas =
-                layerCutout.mode === 'transparent_sprite'
-                  ? layerCutout.canvas
-                  : processStickerChromaKey(lImg);
-              loadedLayers.push({ layer: l, img: cleanCanvas });
-            }
+            if (!l.imageUrl || isDuplicateCastLayer(l, castNames)) continue;
+            const lImg = await preloadImageSafe(l.imageUrl);
+            const layerCutout = processAvatarCutout(lImg);
+            const cleanCanvas =
+              layerCutout.mode === 'transparent_sprite'
+                ? layerCutout.canvas
+                : processStickerChromaKey(lImg);
+            loadedLayers.push({ layer: l, img: cleanCanvas });
           }
           preloadedLivingLayers.current.set(i, loadedLayers);
         }
@@ -529,28 +531,34 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
     const updatedChapters = [...story.chapters];
     let hasUpdates = false;
 
+    const castNames = (story.characters || []).map((c) => c.name).filter(Boolean);
     const charsDesc = (story.characters || []).map((c) => `${c.name} (${c.description || ''})`).join(', ');
 
     for (let i = 0; i < updatedChapters.length; i++) {
       const chap = updatedChapters[i];
-      if (!chap.livingScene || !chap.livingScene.layers || chap.livingScene.layers.length === 0) {
-        setLivingLoadingText(`Identificando Personagens e Atores da Cena ${i + 1} de ${updatedChapters.length}...`);
+      if (!chap.livingScene || !chap.livingScene.backgroundImageUrl) {
+        setLivingLoadingText(`Preparando cenário vazio e ambiente da Cena ${i + 1} de ${updatedChapters.length}...`);
         try {
           const pkg = await generateLivingScenePackage(chap.text, story.theme, charsDesc);
 
-          // 1. Generate Background Art
-          setLivingLoadingText(`Pintando Cenário de Fundo da Cena ${i + 1}...`);
+          // 1. Generate 100% Empty Background Art for animation stage
+          setLivingLoadingText(`Pintando Cenário Vazio da Cena ${i + 1}...`);
           const bgUrl = await generateLayerBackgroundImage(pkg.background_prompt, aspectRatio);
 
-          // 2. Generate Moving Actors with Walk Cycle & Transparent PNG Assets
+          // 2. Keep ONLY non-cast ambient layers BEFORE paying for any sticker API call!
+          const ambientCandidates = (pkg.layers || [])
+            .filter((l) => !isDuplicateCastLayer(l, castNames))
+            .slice(0, 2);
+
           const layersWithImages: LivingSceneLayer[] = [];
-          for (let j = 0; j < pkg.layers.length; j++) {
-            const l = pkg.layers[j];
-            setLivingLoadingText(`Animando Ator ${j + 1}/${pkg.layers.length}: ${l.id} em caminhada de perfil...`);
+          const preloadedNewLayers: { layer: LivingSceneLayer; img: HTMLImageElement | HTMLCanvasElement }[] = [];
+          for (let j = 0; j < ambientCandidates.length; j++) {
+            const l = ambientCandidates[j];
+            setLivingLoadingText(`Animando elemento ambiente ${j + 1}/${ambientCandidates.length}: ${l.id}...`);
             const rawStickerUrl = await generateLayerStickerImage(l.asset_prompt);
-            setLivingLoadingText(`Extraindo fundo transparente (PNG) do Ator ${j + 1}...`);
+            setLivingLoadingText(`Extraindo fundo transparente (PNG) ${j + 1}...`);
             const transparentPngUrl = await convertAssetToTransparentPng(rawStickerUrl);
-            layersWithImages.push({
+            const builtLayer: LivingSceneLayer = {
               id: l.id,
               assetPrompt: l.asset_prompt,
               justificativaCoerencia: l.justificativa_coerencia,
@@ -562,8 +570,22 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
               durationSeconds: l.duration_seconds,
               position: l.position,
               imageUrl: transparentPngUrl,
+            };
+            layersWithImages.push(builtLayer);
+            const lImg = await preloadImageSafe(transparentPngUrl);
+            const lCut = processAvatarCutout(lImg);
+            preloadedNewLayers.push({
+              layer: builtLayer,
+              img: lCut.mode === 'transparent_sprite' ? lCut.canvas : processStickerChromaKey(lImg),
             });
           }
+
+          // Immediately refresh cached background image & ambient layers so old painted-character art is replaced
+          if (bgUrl) {
+            const freshBgImg = await preloadImageSafe(bgUrl);
+            preloadedChapterImages.current.set(i, freshBgImg);
+          }
+          preloadedLivingLayers.current.set(i, preloadedNewLayers);
 
           const livingSceneConfig: LivingSceneConfig = {
             storyAnalysis: pkg.story_analysis,
@@ -881,6 +903,7 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
           paradeTurnPlan: liveParadePlan,
           effectCues: liveEffectCues,
           narrativeEvent: liveNarrativeEvent,
+          hasCleanBackground: Boolean(activeChapter?.livingScene?.backgroundImageUrl),
         });
       }
 
@@ -1075,7 +1098,7 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
 
         let sceneImg = preloadedChapterImages.current.get(i);
         if (!sceneImg) {
-          sceneImg = await preloadImageSafe(chap.generatedImage);
+          sceneImg = await preloadImageSafe(chap.livingScene?.backgroundImageUrl || chap.generatedImage);
           preloadedChapterImages.current.set(i, sceneImg);
         }
         sceneImages.push(sceneImg);
@@ -1209,6 +1232,7 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
         paradeEnabled,
         paradeTurnPlan: firstParadePlan,
         narrativeEvent: firstNarrativeEvent,
+        hasCleanBackground: Boolean(firstChap.livingScene?.backgroundImageUrl),
       });
 
       setRecordStatus('recording');
@@ -1264,6 +1288,7 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
           paradeEnabled,
           paradeTurnPlan: firstParadePlan,
           narrativeEvent: firstNarrativeEvent,
+          hasCleanBackground: Boolean(firstChap.livingScene?.backgroundImageUrl),
         });
       });
 
@@ -1390,6 +1415,7 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
                   paradeTurnPlan: turnParadePlan,
                   effectCues: turnEffectCues,
                   narrativeEvent: turnNarrativeEvent,
+                  hasCleanBackground: Boolean(chap.livingScene?.backgroundImageUrl),
                 });
               },
               (turnStartCtxTime, totalSec) => {
@@ -1441,6 +1467,7 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
                 paradeTurnPlan: legacyParadePlan,
                 effectCues: legacyEffectCues,
                 narrativeEvent: legacyNarrativeEvent,
+                hasCleanBackground: Boolean(chap.livingScene?.backgroundImageUrl),
               });
             },
             (turnStartCtxTime, totalSec) => {
@@ -1499,6 +1526,7 @@ export const CineastaPlayer: React.FC<CineastaPlayerProps> = ({
           paradeEnabled,
           paradeTurnPlan: lastParadePlan,
           narrativeEvent: lastNarrativeEvent,
+          hasCleanBackground: Boolean(lastChap.livingScene?.backgroundImageUrl),
         });
       });
 
